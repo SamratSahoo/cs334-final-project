@@ -37,7 +37,10 @@ class Settings:
     mocap_source: str = "sim"
     motive_room: str = "dance"
     motive_ip: str = "172.24.68.67"
-    multicast: bool = True
+    # Unicast by default: the laptop runs on EE-IoT to reach Gita, and multicast
+    # does not route from there to the mocap subnet. Switch to multicast on the
+    # Setup page if the laptop is on the same subnet as Motive (e.g. SRC).
+    multicast: bool = False
     up_axis: str = "y"
     wand_length: float | None = None
 
