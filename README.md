@@ -106,17 +106,28 @@ ROS topics** on **Setup** rediscovers the interface, and
 [`scripts/gita_probe.sh`](scripts/gita_probe.sh), run on the robodorm computer,
 captures it in full.
 
+### Switching Wi-Fi from the dashboard
+
+The **Network** panel on **Setup** lists every network interface, scans for
+Wi-Fi, and joins a network without leaving the dashboard. Hidden networks like
+`EE-IoT` do not appear in a scan, so type the name in. Joining briefly drops the
+laptop's connection, including the one the robots are reached over, so the
+failsafes stop any moving robot until it settles.
+
 ### One network, not two
 
-Good news from the room: `EE-IoT` can reach the mocap computers directly, so one
-Wi-Fi connection does both Gita and mocap. Join `EE-IoT`, point **Setup** at the
-room's Motive address, and you are set. ROS discovery and the mocap stream both
-work over it.
+One Wi-Fi radio joins one network at a time, so the laptop cannot be on `SRC`
+and `EE-IoT` at once. The good news from the room: `EE-IoT` reaches the mocap
+computers directly, so one connection does both Gita and mocap. Join `EE-IoT`,
+point **Setup** at the room's Motive address, and you are set — ROS discovery
+and the mocap stream both work over it. NatNet must be set to **Unicast** for
+the stream to cross from the mocap subnet to EE-IoT; multicast does not route
+between them.
 
-If a future setup blocks that route, the fallbacks are a USB Ethernet adapter on
-`SRC` for mocap (staff must register its MAC address), or, if ROS discovery is
-blocked but the robot is reachable, entering the robot's address under **Robot
-addresses** on **Setup** to use unicast discovery.
+To truly be on both networks at once, add a second interface — a USB Wi-Fi
+adapter (join `SRC` on it, keep `EE-IoT` on the built-in Wi-Fi) or a USB
+Ethernet adapter wired to `SRC` (staff must register its MAC address). A second
+interface shows up in the Network panel, each joinable on its own.
 
 ## Safety
 

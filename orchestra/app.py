@@ -122,6 +122,19 @@ class Hub:
             deadline = max(deadline + TICK_SECONDS, monotonic())
             await asyncio.sleep(max(0.0, deadline - monotonic()))
 
+    async def _join_wifi(self, device: str, ssid: str, password: str) -> None:
+        """Switch Wi-Fi, then refresh the network view so the UI shows the result.
+
+        This drops whatever the laptop was on, including the networks the robots
+        and mocap are reached over, so the dashboard's own data links blink until
+        it settles. The engine's failsafes stop the robots if that happens mid-drive.
+        """
+        loop = asyncio.get_running_loop()
+        result = await loop.run_in_executor(None, netinfo.join_wifi, device, ssid, password)
+        self.broadcast({"type": "join", "ok": result["ok"], "result": result})
+        snapshot = await loop.run_in_executor(None, netinfo.snapshot, self.engine.settings.motive_ip)
+        self.broadcast({"type": "net", "ok": True, "result": snapshot})
+
     async def in_worker(self, reply: str, work, *args) -> None:
         """Run a blocking diagnostic off the loop, then report its result."""
         loop = asyncio.get_running_loop()
@@ -155,6 +168,14 @@ class Hub:
             self.broadcast_config()
         elif kind == "net.refresh":
             asyncio.create_task(self.in_worker("net", netinfo.snapshot, engine.settings.motive_ip))
+        elif kind == "net.scan":
+            device = str(message.get("device") or netinfo.wifi_device() or "en0")
+            asyncio.create_task(self.in_worker("wifi", netinfo.scan_wifi, device))
+        elif kind == "net.join":
+            device = str(message.get("device") or netinfo.wifi_device() or "en0")
+            ssid = str(message["ssid"])
+            password = str(message.get("password", ""))
+            asyncio.create_task(self._join_wifi(device, ssid, password))
         elif kind == "wand.calibrate":
             self.broadcast({"type": "notice", "text": "Calibrated" if engine.calibrate() else "No wand in view to calibrate from"})
             self.broadcast_config()

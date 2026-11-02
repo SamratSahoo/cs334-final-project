@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { live, useLive } from "../live";
-import type { Config, NetInfo, Tick } from "../types";
+import type { Config, Interface, NetInfo, Tick } from "../types";
 import { Panel, Segmented, Status, type Level } from "./ui";
 
 interface Check {
@@ -117,6 +117,145 @@ function checks(state: Tick, net: NetInfo | null): Check[] {
         },
   );
   return list;
+}
+
+function NetworkPanel({ net }: { net: NetInfo | null }) {
+  const { wifi, scanningWifi, joining } = live;
+  const wifiInterfaces = net?.interfaces.filter((i) => i.kind === "wifi") ?? [];
+  const [device, setDevice] = useState("");
+  const [ssid, setSsid] = useState("EE-IoT");
+  const [password, setPassword] = useState("");
+
+  const current = wifiInterfaces.find((i) => i.device === device) ?? wifiInterfaces[0];
+  const activeDevice = device || current?.device || "en0";
+  const singleRadio = wifiInterfaces.length < 2;
+
+  return (
+    <Panel
+      title="Network"
+      className="span-all"
+      aside={
+        <button className="button quiet" onClick={() => live.send({ type: "net.refresh" })}>
+          Refresh
+        </button>
+      }
+    >
+      <div className="panel-body">
+        <table className="table">
+          <thead>
+            <tr>
+              <th>Interface</th>
+              <th>Network</th>
+              <th>Address</th>
+              <th>Reaches</th>
+            </tr>
+          </thead>
+          <tbody>
+            {(net?.interfaces ?? []).map((item: Interface) => (
+              <tr key={item.device}>
+                <td>
+                  {item.port} <span className="tag">{item.device}</span>
+                </td>
+                <td>{item.kind === "wifi" ? (item.ssid ?? "—") : item.ip ? "wired" : "—"}</td>
+                <td className="mono">{item.ip ?? "—"}</td>
+                <td>
+                  {item.ip
+                    ? reaches(item, net)
+                    : "—"}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+
+        <div className="row" style={{ alignItems: "flex-end" }}>
+          {wifiInterfaces.length > 1 && (
+            <div className="field" style={{ width: 150 }}>
+              <label htmlFor="net-device">Wi-Fi adapter</label>
+              <select
+                id="net-device"
+                value={activeDevice}
+                onChange={(event) => setDevice(event.target.value)}
+              >
+                {wifiInterfaces.map((i) => (
+                  <option key={i.device} value={i.device}>
+                    {i.port} ({i.device})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+          <div className="field grow">
+            <label htmlFor="net-ssid">Network name</label>
+            <input
+              id="net-ssid"
+              list="wifi-list"
+              value={ssid}
+              onChange={(event) => setSsid(event.target.value)}
+              placeholder="Type a hidden name, or Scan"
+            />
+            <datalist id="wifi-list">
+              {(wifi ?? []).map((name) => (
+                <option key={name} value={name} />
+              ))}
+            </datalist>
+          </div>
+          <div className="field grow">
+            <label htmlFor="net-pw">Password</label>
+            <input
+              id="net-pw"
+              type="password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              placeholder="Leave empty for an open network"
+            />
+          </div>
+          <button
+            className="button"
+            disabled={scanningWifi}
+            onClick={() => {
+              live.scanningWifi = true;
+              live.send({ type: "net.scan", device: activeDevice });
+            }}
+          >
+            {scanningWifi ? "Scanning" : "Scan"}
+          </button>
+          <button
+            className="button"
+            disabled={joining || !ssid}
+            onClick={() => {
+              live.joining = true;
+              live.send({ type: "net.join", device: activeDevice, ssid, password });
+            }}
+          >
+            {joining ? "Joining…" : "Join"}
+          </button>
+        </div>
+
+        {singleRadio && (
+          <div className="callout">
+            This laptop has one Wi-Fi radio, so it is on one network at a time.
+            Mocap streams over the SRC range and Gita is on EE-IoT — but EE-IoT reaches
+            the Motive computers directly, so it can serve both. To be on two Wi-Fi
+            networks at once, add a USB Wi-Fi adapter and it appears here as a second
+            interface.
+          </div>
+        )}
+        <p className="hint">
+          Joining switches this laptop's Wi-Fi, so the dashboard's own link blinks
+          until it settles. Hidden networks like EE-IoT will not show in a scan — type
+          the name in.
+        </p>
+      </div>
+    </Panel>
+  );
+}
+
+function reaches(item: Interface, net: NetInfo | null): string {
+  const parts: string[] = [];
+  if (net?.onMocapNetwork && item.ip?.startsWith("172.24")) parts.push("mocap");
+  if (item.ssid === "EE-IoT") parts.push("Gita");
+  return parts.length ? parts.join(", ") : "network";
 }
 
 function Preflight({ state, net }: { state: Tick; net: NetInfo | null }) {
@@ -465,6 +604,7 @@ export function Setup() {
     <div className="page">
       <div className="page-grid">
         <Preflight state={state} net={net} />
+        <NetworkPanel net={net} />
         <MocapForm config={config} state={state} />
         <WandForm config={config} state={state} />
         <GitaNetwork config={config} net={net} />

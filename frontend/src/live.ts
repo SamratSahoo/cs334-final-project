@@ -20,6 +20,9 @@ class Live {
   config: Config | null = null;
   connected = false;
   net: NetInfo | null = null;
+  wifi: string[] | null = null;
+  scanningWifi = false;
+  joining = false;
   probe: ProbeResult | null = null;
   probing = false;
   scan: { topics: ScanTopic[]; domains: number[]; error?: string } | null = null;
@@ -80,6 +83,14 @@ class Live {
       }
       case "net":
         if (message.ok) this.net = message.result;
+        break;
+      case "wifi":
+        this.scanningWifi = false;
+        if (message.ok) this.wifi = message.result;
+        break;
+      case "join":
+        this.joining = false;
+        this.setNotice(message.result?.message ?? (message.ok ? "Joined" : "Could not join"));
         break;
       case "probe":
         this.probing = false;

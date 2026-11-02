@@ -170,13 +170,21 @@ export interface Config {
   datasets: string[];
 }
 
+export interface Interface {
+  device: string;
+  port: string;
+  kind: "wifi" | "ethernet";
+  ip: string | null;
+  ssid: string | null;
+}
+
 export interface NetInfo {
   device: string | null;
   ssid: string | null;
   activeMac: string | null;
   hardwareMac: string | null;
   privateMac: boolean;
-  interfaces: { name: string; ip: string }[];
+  interfaces: Interface[];
   onMocapNetwork: boolean;
   onGitaNetwork: boolean;
   motiveRoutable: boolean;
