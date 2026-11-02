@@ -257,6 +257,7 @@ class Engine:
                 "elevation": wand.elevation,
                 "gestureSize": wand.gesture_size,
                 "energy": wand.energy,
+                "intensity": wand.intensity,
                 "smoothness": wand.smoothness,
                 "bpm": wand.bpm,
                 "confidence": wand.confidence,

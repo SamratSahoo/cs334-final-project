@@ -51,13 +51,36 @@ def test_dance_sways_in_time_and_returns_to_centre():
     steps = 400
     bar = 4 * 60.0 / music.bpm
     for i in range(steps):
-        linear, angular = wand_drive(tracked(), music, "dance", LIMITS, i * bar / steps)
+        # Below the spin threshold, so the sway still averages to zero.
+        linear, angular = wand_drive(tracked(intensity=0.8), music, "dance", LIMITS, i * bar / steps)
         total_turn += angular * bar / steps
         total_drive += linear * bar / steps
         peak = max(peak, abs(angular))
     assert peak > 0.8
     assert total_turn == pytest.approx(0.0, abs=0.02)
     assert total_drive == pytest.approx(0.0, abs=0.02)
+
+
+def test_dance_amplitude_grows_with_intensity():
+    music = Music(playing=True, bpm=120.0, dynamics=1.0, balance=1.0, last_beat=0.0)
+
+    def peak(intensity):
+        return max(
+            abs(wand_drive(tracked(intensity=intensity), music, "dance", LIMITS, i * 0.005)[1])
+            for i in range(200)
+        )
+
+    assert peak(0.1) < 0.4 < peak(0.9)
+
+
+def test_dance_tips_into_a_spin_at_the_top_of_the_dial():
+    music = Music(playing=True, bpm=120.0, dynamics=1.0, balance=0.0, last_beat=0.0)
+    bar = 4 * 60.0 / music.bpm
+    net = sum(
+        wand_drive(tracked(intensity=1.0), music, "dance", LIMITS, i * bar / 400)[1] * bar / 400
+        for i in range(400)
+    )
+    assert abs(net) > 0.3  # a net rotation, not a zero-mean sway
 
 
 def test_gita_leads_harder_when_its_section_is_featured():
@@ -387,6 +410,15 @@ def test_wand_pose_is_neutral_when_the_wand_is_lost():
     pose = wand_pose(WandFeatures(t=0.0), Music(), Expression(), HEAD, AUDIENCE)
     assert pose.yaw == 0.0
     assert pose.pitch == 0.0
+
+
+def test_reachy_grows_more_animated_with_intensity():
+    calm = wand_pose(tracked(intensity=0.0), Music(), Expression(), HEAD, AUDIENCE)
+    lively = wand_pose(tracked(intensity=1.0), Music(), Expression(), HEAD, AUDIENCE)
+    # Antennas perk up and the head lifts as the conductor gets more vigorous.
+    assert lively.antenna_right > calm.antenna_right
+    assert lively.antenna_left > calm.antenna_left
+    assert lively.lift > calm.lift
 
 
 def test_a_server_that_is_not_a_daemon_is_not_mistaken_for_one(monkeypatch):

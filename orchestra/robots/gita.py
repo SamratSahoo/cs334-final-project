@@ -66,9 +66,23 @@ def wand_drive(
         return 0.0, 0.0
     beats = (now - music.last_beat) * music.bpm / 60.0
     lead = 0.35 + 0.65 * (music.balance + 1.0) / 2.0
-    amount = music.dynamics * lead
-    angular = amount * limits.max_angular * math.sin(math.pi * beats)
-    linear = amount * 0.35 * limits.max_linear * math.sin(math.pi * beats / 2.0)
+    sharp = 1.0 - wand.smoothness
+
+    # How much it sways: a little whenever the music plays, a lot when the
+    # conductor is vigorous, dialed down when the music is quiet.
+    amount = (0.2 + 0.8 * wand.intensity) * lead * (0.5 + 0.5 * music.dynamics)
+
+    def shaped(value: float) -> float:
+        # Sharper gestures square the swing off into crisper, more abrupt sways;
+        # the drive gate still caps acceleration, so it stays safe.
+        return math.copysign(abs(value) ** (1.0 - 0.6 * sharp), value)
+
+    angular = amount * limits.max_angular * shaped(math.sin(math.pi * beats))
+    linear = amount * 0.35 * limits.max_linear * shaped(math.sin(math.pi * beats / 2.0))
+
+    # Near the top of the dial the sway tips over into a slow spin on the spot.
+    spin = max(0.0, (wand.intensity - 0.8) / 0.2)
+    angular += spin * 0.35 * limits.max_angular
     return linear, angular
 
 

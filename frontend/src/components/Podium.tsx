@@ -153,6 +153,11 @@ export function Podium() {
           ))}
         </div>
 
+        <Meter
+          label="Expression"
+          value={wand.intensity}
+          text={wand.intensity > 0.66 ? "Vigorous" : wand.intensity < 0.33 ? "Calm" : "Moderate"}
+        />
         <Meter label="Loudness" value={music.dynamics} />
         <Meter label="Busyness" value={music.density} />
         <Meter

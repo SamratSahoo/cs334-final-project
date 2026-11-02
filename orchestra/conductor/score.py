@@ -93,11 +93,17 @@ def conduct(wand: WandFeatures, previous: Music, mapping: Mapping, dt: float) ->
     # Attacks follow the hand; decays linger, like a hall.
     tau = 0.12 if target_dynamics > music.dynamics else 0.6
     music.dynamics = _ease(music.dynamics, target_dynamics, dt, tau)
-    music.density = _ease(music.density, level, dt, 0.5)
+    # Busyness follows overall intensity, not just stroke size, so quick small
+    # gestures still fill the texture out.
+    density_target = min(1.0, 0.4 * level + 0.7 * wand.intensity)
+    music.density = _ease(music.density, density_target, dt, 0.5)
 
     if wand.tracked:
         music.balance = _ease(music.balance, wand.lateral, dt, 0.18)
-        music.register = _ease(music.register, wand.height, dt, 0.3)
+        # Register follows the hand's height, biased up a little when vigorous so
+        # intense passages sound brighter. Height alone still spans the range.
+        register = max(-1.0, min(1.0, wand.height + 0.25 * wand.intensity))
+        music.register = _ease(music.register, register, dt, 0.3)
         music.articulation = _ease(music.articulation, wand.smoothness, dt, 0.4)
 
     return music

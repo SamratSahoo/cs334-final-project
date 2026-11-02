@@ -183,6 +183,7 @@ class WandFeatures:
     elevation: float = 0.0
     gesture_size: float = 0.0  # Metres of drop per beat.
     energy: float = 0.0  # 0..1 how vigorously the wand is moving.
+    intensity: float = 0.0  # 0..1 overall: vigour and stroke size combined.
     smoothness: float = 1.0  # 0 = sharp, angular strokes .. 1 = flowing.
     bpm: float | None = None
     confidence: float = 0.0
@@ -293,6 +294,9 @@ class GestureAnalyzer:
             elevation=math.asin(_clip(float(pointing @ UP) / length)),
             gesture_size=self._gesture_size,
             energy=self._energy,
+            # Overall expressivity: how vigorous (energy) and how big the strokes
+            # are. One dial the robots and the sound scale against.
+            intensity=min(1.0, 0.6 * self._energy + 0.4 * min(1.0, self._gesture_size / 0.3)),
             smoothness=self._smoothness,
             bpm=self.detector.bpm,
             confidence=self.detector.confidence,

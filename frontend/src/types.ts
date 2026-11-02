@@ -34,6 +34,7 @@ export interface Tick {
     elevation: number;
     gestureSize: number;
     energy: number;
+    intensity: number;
     smoothness: number;
     bpm: number | null;
     confidence: number;

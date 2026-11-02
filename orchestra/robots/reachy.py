@@ -146,20 +146,35 @@ def wand_pose(
     head: tuple[float, float, float],
     audience: tuple[float, float, float],
 ) -> Pose:
-    """Reachy's pose while following the wand."""
+    """Reachy's pose while following the wand.
+
+    Two dials from the conductor shape it. Intensity (vigour and stroke size)
+    perks the antennas up, grows the nods and flicks, and adds a live little
+    weave, so a gentle hand leaves it calm and drooped and a vigorous hand makes
+    it alert and animated. Sharpness is applied to the smoothing in ``_stream``.
+    """
+    intensity = wand.intensity if wand.tracked else 0.0
     yaw, pitch = aim_at(wand.tip, head, audience) if wand.tracked else (0.0, 0.0)
     # The head leads and the body turns part way, as a person looks round.
     body = 0.45 * yaw
     lead = 0.35 + 0.65 * (1.0 - music.balance) / 2.0
-    flick = expression.flick * math.radians(55) * lead
+
+    # Antennas rise with intensity (relaxed when calm, standing when excited),
+    # with the note flicks on top and a wider swing the more animated it is.
+    antenna_base = math.radians(5) + intensity * math.radians(32)
+    flick = expression.flick * math.radians(30 + 45 * intensity) * lead
+    # A small head weave that only appears, and quickens, with intensity.
+    weave = intensity * math.radians(4) * math.sin(wand.t * (3.0 + 7.0 * intensity))
+    nod_gain = 0.6 + 0.9 * intensity
+
     return Pose(
-        yaw=yaw - body,
-        pitch=pitch + expression.nod * math.radians(11),
-        roll=expression.nod * expression.side * math.radians(5),
-        lift=0.012 * music.dynamics,
+        yaw=yaw - body + weave,
+        pitch=pitch + expression.nod * math.radians(11) * nod_gain + intensity * math.radians(3),
+        roll=expression.nod * expression.side * math.radians(5) + weave * 0.4,
+        lift=(0.006 + 0.014 * intensity) * (0.5 + 0.5 * music.dynamics),
         body_yaw=body,
-        antenna_right=expression.side * flick,
-        antenna_left=-expression.side * flick,
+        antenna_right=antenna_base + expression.side * flick,
+        antenna_left=antenna_base - expression.side * flick,
     ).clamped()
 
 
@@ -254,6 +269,7 @@ class Reachy:
         self._teleop = Pose()
         self._smoothed = Pose()
         self._seeded = False
+        self._sharpness = 0.0  # 0 flowing .. 1 sharp; drives how snappy motion is.
         self._torque_on = False
         self._mini = None
         self._jobs: queue.Queue = queue.Queue()
@@ -338,6 +354,7 @@ class Reachy:
         self.expression.advance(now, dt)
         if self.mode == "wand":
             self._target = wand_pose(wand, music, self.expression, self.head, self.audience)
+            self._sharpness = 1.0 - wand.smoothness
 
     # Worker threads.
 
@@ -448,7 +465,10 @@ class Reachy:
             self._seeded = True
         # A short low-pass turns stepped input into motion that is kind to the
         # motors, and bounds how hard a jumpy target can pull on them.
-        alpha = 1.0 - math.exp(-dt / 0.07)
+        # Sharp, staccato conducting snaps the head to the target; flowing motion
+        # eases it. Only the wand sets sharpness; teleop keeps the steady default.
+        tau = 0.07 if self.mode != "wand" else 0.12 - 0.08 * self._sharpness
+        alpha = 1.0 - math.exp(-dt / tau)
         current = asdict(self._smoothed)
         for key, value in asdict(target).items():
             current[key] += (value - current[key]) * alpha
