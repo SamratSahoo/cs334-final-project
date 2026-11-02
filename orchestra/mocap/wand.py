@@ -21,7 +21,9 @@ import numpy as np
 
 from .natnet import Marker
 
-MIN_SPACING = 0.05
+# A wand's two markers can sit as close as a few centimetres; keep the floor low
+# so a small wand is accepted without having to set its length by hand.
+MIN_SPACING = 0.03
 MAX_SPACING = 1.5
 # Between frames even a fast flick stays well under this, so a bigger jump means
 # the track latched onto a different point.
