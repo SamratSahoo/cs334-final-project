@@ -1,0 +1,89 @@
+"""Paths, known hardware facts, and settings remembered between runs."""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+ROOT = Path(__file__).resolve().parent.parent
+SOUNDS_DIR = ROOT / "sounds"
+STATE_DIR = ROOT / ".orchestra"
+SETTINGS_PATH = STATE_DIR / "settings.json"
+FRONTEND_DIST = ROOT / "frontend" / "dist"
+DAEMON_LOG = STATE_DIR / "reachy-daemon.log"
+
+DEFAULT_PORT = 8840
+
+# Motive PCs, from the SRC OptiTrack onboarding notes. OceanWalk publishes no
+# streaming address, so it needs one entered by hand.
+MOTIVE_ROOMS = [
+    {"id": "dance", "name": "Dance Studio", "ip": "172.24.68.67", "license": "Unlimited"},
+    {"id": "field", "name": "Field & Construction", "ip": "172.24.68.77", "license": "Unlimited"},
+    {"id": "domestic", "name": "Domestic Suite", "ip": "172.24.69.66", "license": "Tracker"},
+    {"id": "kitchen", "name": "Kitchen", "ip": "172.24.69.102", "license": "Tracker"},
+    {"id": "logistics", "name": "Logistics & Manufacturing", "ip": "172.24.69.108", "license": "Tracker"},
+    {"id": "custom", "name": "Other", "ip": "", "license": ""},
+]
+
+GITA_ROBOTS = [{"id": 1, "name": "Packard"}, {"id": 3, "name": "Rosie"}]
+
+
+@dataclass
+class Settings:
+    mocap_source: str = "sim"
+    motive_room: str = "dance"
+    motive_ip: str = "172.24.68.67"
+    multicast: bool = True
+    up_axis: str = "y"
+    wand_length: float | None = None
+
+    # Where the conductor stands and faces, set by Calibrate.
+    origin: list[float] = field(default_factory=lambda: [0.0, 1.3, 0.5])
+    forward: list[float] = field(default_factory=lambda: [0.0, 0.0, 1.0])
+
+    # Head position in the room, for aiming Reachy's gaze at the wand. The
+    # conductor faces +z, so their left, where Reachy's section sits, is +x.
+    reachy_position: list[float] = field(default_factory=lambda: [0.8, 0.9, 2.0])
+
+    gita_robot: int = 1
+    gita_domain: int = 0
+    gita_interface: str = ""
+    gita_peers: str = ""
+    # Not yet confirmed against the real robot. See scripts/gita_probe.sh.
+    gita_velocity_topic: str = "/cmd_vel"
+    gita_verified: bool = False
+    gita_max_speed: float = 0.5
+    gita_wand_style: str = "dance"
+
+    meter: int = 4
+    scale: str = "minor pentatonic"
+    root: str = "A"
+    sensitivity: float = 1.0
+    master: float = 0.9
+
+
+def load_settings(path: Path = SETTINGS_PATH) -> Settings:
+    settings = Settings()
+    if not path.exists():
+        return settings
+    try:
+        stored = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        log.warning("Ignoring unreadable settings file %s: %s", path, exc)
+        return settings
+    known = {f.name for f in fields(Settings)}
+    for key, value in stored.items():
+        if key in known:
+            setattr(settings, key, value)
+    return settings
+
+
+def save_settings(settings: Settings, path: Path = SETTINGS_PATH) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(asdict(settings), indent=2) + "\n")
+    temporary.replace(path)

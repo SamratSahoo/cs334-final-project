@@ -1,0 +1,304 @@
+"""Turn the wand's motion into the things a musician reads from a conductor.
+
+Beat detection uses the ictus: the instant the baton stops falling and rebounds.
+Every beat of a conducting pattern has this low point, including the sideways
+beats 2 and 3 of a 4/4, so one rule covers all of them.
+
+Roll is deliberately absent. Rotation about the line through two markers leaves
+both markers where they are, so wand twist cannot be recovered from this data.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+from dataclasses import dataclass, field
+from statistics import median
+
+import numpy as np
+
+from ..mocap.wand import WandPose
+
+UP = np.array((0.0, 1.0, 0.0))
+
+
+class OneEuroFilter:
+    """Low-pass whose cutoff rises with speed: still when still, fast when fast.
+
+    A fixed filter must trade jitter against lag. Lag here would delay every
+    beat, while jitter would fire false ones.
+    """
+
+    def __init__(self, min_cutoff: float = 2.5, beta: float = 0.6, d_cutoff: float = 12.0) -> None:
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self.value: np.ndarray | None = None
+        self.derivative: np.ndarray | None = None
+
+    @staticmethod
+    def _alpha(cutoff: float, dt: float) -> float:
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def reset(self) -> None:
+        self.value = None
+        self.derivative = None
+
+    def __call__(self, x: np.ndarray, dt: float) -> np.ndarray:
+        if self.value is None or self.derivative is None or dt <= 0:
+            self.value = x.copy()
+            self.derivative = np.zeros_like(x)
+            return self.value
+        raw_derivative = (x - self.value) / dt
+        d_alpha = self._alpha(self.d_cutoff, dt)
+        self.derivative = d_alpha * raw_derivative + (1 - d_alpha) * self.derivative
+        cutoff = self.min_cutoff + self.beta * float(np.linalg.norm(self.derivative))
+        alpha = self._alpha(cutoff, dt)
+        self.value = alpha * x + (1 - alpha) * self.value
+        return self.value
+
+
+@dataclass(slots=True)
+class Beat:
+    t: float
+    depth: float  # How far the baton fell into this beat, in metres.
+    number: int  # Position in the bar, 1-based.
+
+
+@dataclass
+class BeatDetector:
+    meter: int = 4
+    min_depth: float = 0.035
+    min_interval: float = 0.26  # 230 BPM.
+    max_interval: float = 2.2  # 27 BPM; longer gaps start a new phrase.
+    _top: float | None = None
+    _bottom: float = 0.0
+    _armed: bool = False
+    _last_beat: float | None = None
+    _intervals: deque[float] = field(default_factory=lambda: deque(maxlen=6))
+    _depths: deque[float] = field(default_factory=lambda: deque(maxlen=8))
+    _number: int = 0
+
+    def reset(self) -> None:
+        self._top = None
+        self._armed = False
+        self._last_beat = None
+        self._intervals.clear()
+        self._depths.clear()
+        self._number = 0
+
+    def _next_number(self, depth: float) -> int:
+        # Conductors make beat 1 the biggest, so a clearly deeper beat re-syncs
+        # the count if the pattern was picked up mid-bar.
+        recent = list(self._depths)
+        if len(recent) >= 3 and depth > 1.35 * median(recent):
+            self._number = 1
+        else:
+            self._number = self._number % self.meter + 1
+        self._depths.append(depth)
+        return self._number
+
+    def update(self, t: float, y: float, vy: float) -> Beat | None:
+        if self._top is None or y > self._top:
+            self._top = y
+            self._bottom = y
+            self._armed = False
+        self._bottom = min(self._bottom, y)
+
+        if not self._armed and self._top - y >= self.min_depth and vy < 0:
+            self._armed = True
+
+        if not self._armed or vy < 0:
+            return None
+        if self._last_beat is not None and t - self._last_beat < self.min_interval:
+            return None
+
+        depth = self._top - self._bottom
+        if self._last_beat is not None:
+            interval = t - self._last_beat
+            if interval <= self.max_interval:
+                self._intervals.append(interval)
+            else:
+                self._intervals.clear()
+                self._number = 0
+        self._last_beat = t
+        self._top = y
+        self._bottom = y
+        self._armed = False
+        return Beat(t, depth, self._next_number(depth))
+
+    @property
+    def bpm(self) -> float | None:
+        if len(self._intervals) < 2:
+            return None
+        return 60.0 / median(self._intervals)
+
+    @property
+    def confidence(self) -> float:
+        if len(self._intervals) < 2:
+            return 0.0
+        mid = median(self._intervals)
+        spread = median(abs(i - mid) for i in self._intervals)
+        return max(0.0, min(1.0, 1.0 - 6.0 * spread / mid))
+
+    @property
+    def last_beat(self) -> float | None:
+        return self._last_beat
+
+
+@dataclass(slots=True)
+class Calibration:
+    """Where the conductor stands and which way they face."""
+
+    origin: np.ndarray = field(default_factory=lambda: np.array((0.0, 1.3, 0.0)))
+    forward: np.ndarray = field(default_factory=lambda: np.array((0.0, 0.0, 1.0)))
+
+    @property
+    def right(self) -> np.ndarray:
+        return np.cross(self.forward, UP)
+
+    def from_wand(self, pose: WandPose) -> None:
+        """Take the current wand pose as the neutral position and facing."""
+        pointing = pose.tip - pose.butt
+        horizontal = pointing - UP * float(pointing @ UP)
+        norm = float(np.linalg.norm(horizontal))
+        if norm > 1e-3:
+            self.forward = horizontal / norm
+        self.origin = pose.tip.copy()
+
+
+@dataclass(slots=True)
+class WandFeatures:
+    t: float
+    tracked: bool = False
+    visible: int = 0
+    tip: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    butt: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    speed: float = 0.0
+    lateral: float = 0.0  # -1 far left .. +1 far right.
+    height: float = 0.0  # -1 low .. +1 high.
+    reach: float = 0.0  # -1 pulled in .. +1 pushed out.
+    azimuth: float = 0.0  # Wand heading, radians, 0 = straight ahead.
+    elevation: float = 0.0
+    gesture_size: float = 0.0  # Metres of drop per beat.
+    energy: float = 0.0  # 0..1 how vigorously the wand is moving.
+    smoothness: float = 1.0  # 0 = sharp, angular strokes .. 1 = flowing.
+    bpm: float | None = None
+    confidence: float = 0.0
+    beat: Beat | None = None
+
+
+def _ease(current: float, target: float, dt: float, tau: float) -> float:
+    return current + (target - current) * (1.0 - math.exp(-dt / tau))
+
+
+class GestureAnalyzer:
+    """Stateful per-frame analysis. Feed it every wand pose in time order."""
+
+    # Half-widths of the conducting space, in metres.
+    LATERAL_RANGE = 0.55
+    HEIGHT_RANGE = 0.45
+    REACH_RANGE = 0.45
+
+    # Peak-to-mean speed. A sine stroke is pi/2, or about 1.6.
+    CREST_LEGATO = 1.7
+    CREST_STACCATO = 3.5
+    ARTICULATION_WINDOW = 0.6  # Seconds; spans a beat at conducting tempos.
+
+    def __init__(self, meter: int = 4) -> None:
+        self.calibration = Calibration()
+        self.detector = BeatDetector(meter=meter)
+        self.tip_filter = OneEuroFilter()
+        self.butt_filter = OneEuroFilter()
+        self._t: float | None = None
+        self._previous_tip: np.ndarray | None = None
+        self._velocity = np.zeros(3)
+        self._gesture_size = 0.0
+        self._energy = 0.0
+        self._smoothness = 1.0
+        self._peak_speed = 0.0
+        self._mean_speed = 0.0
+
+    def set_meter(self, meter: int) -> None:
+        self.detector.meter = meter
+
+    def reset(self) -> None:
+        self.detector.reset()
+        self.tip_filter.reset()
+        self.butt_filter.reset()
+        self._t = None
+        self._previous_tip = None
+        self._velocity = np.zeros(3)
+        self._gesture_size = 0.0
+        self._energy = 0.0
+
+    def lost(self, t: float) -> WandFeatures:
+        self.reset()
+        return WandFeatures(t=t)
+
+    def update(self, pose: WandPose) -> WandFeatures:
+        dt = 0.0 if self._t is None else pose.t - self._t
+        self._t = pose.t
+        if dt < 0:
+            self.reset()
+            dt = 0.0
+
+        tip = self.tip_filter(pose.tip, dt)
+        butt = self.butt_filter(pose.butt, dt)
+
+        beat = None
+        if self._previous_tip is not None and dt > 0:
+            velocity = (tip - self._previous_tip) / dt
+            self._velocity = velocity
+            beat = self.detector.update(pose.t, float(tip[1]), float(velocity[1]))
+
+            speed = float(np.linalg.norm(velocity))
+            self._energy = _ease(self._energy, min(1.0, speed / 2.2), dt, 0.25)
+            self._mean_speed = _ease(self._mean_speed, speed, dt, self.ARTICULATION_WINDOW)
+            self._peak_speed = max(speed, self._peak_speed * math.exp(-dt / self.ARTICULATION_WINDOW))
+            # Flowing motion keeps moving; a staccato stroke darts and then
+            # rests. So the peak-to-mean ratio of speed tells them apart, and
+            # unlike acceleration it is not dominated by marker noise. Below a
+            # crawl the ratio means nothing, so the last reading stands.
+            if self._mean_speed > 0.05:
+                crest = self._peak_speed / self._mean_speed
+                span = self.CREST_STACCATO - self.CREST_LEGATO
+                target = max(0.0, min(1.0, (self.CREST_STACCATO - crest) / span))
+                self._smoothness = _ease(self._smoothness, target, dt, 0.6)
+        self._previous_tip = tip.copy()
+
+        if beat:
+            weight = 0.35 if self._gesture_size else 1.0
+            self._gesture_size += weight * (beat.depth - self._gesture_size)
+
+        calibration = self.calibration
+        offset = tip - calibration.origin
+        pointing = tip - butt
+        length = max(float(np.linalg.norm(pointing)), 1e-6)
+        along = float(pointing @ calibration.forward)
+        across = float(pointing @ calibration.right)
+
+        return WandFeatures(
+            t=pose.t,
+            tracked=True,
+            visible=pose.visible,
+            tip=(float(tip[0]), float(tip[1]), float(tip[2])),
+            butt=(float(butt[0]), float(butt[1]), float(butt[2])),
+            speed=float(np.linalg.norm(self._velocity)),
+            lateral=_clip(float(offset @ calibration.right) / self.LATERAL_RANGE),
+            height=_clip(float(offset @ UP) / self.HEIGHT_RANGE),
+            reach=_clip(float(offset @ calibration.forward) / self.REACH_RANGE),
+            azimuth=math.atan2(across, along),
+            elevation=math.asin(_clip(float(pointing @ UP) / length)),
+            gesture_size=self._gesture_size,
+            energy=self._energy,
+            smoothness=self._smoothness,
+            bpm=self.detector.bpm,
+            confidence=self.detector.confidence,
+            beat=beat,
+        )
+
+
+def _clip(value: float) -> float:
+    return max(-1.0, min(1.0, value))

@@ -1,0 +1,211 @@
+import math
+
+import numpy as np
+import pytest
+
+from orchestra.conductor.gesture import BeatDetector, GestureAnalyzer, OneEuroFilter, WandFeatures
+from orchestra.conductor.score import Mapping, Music, conduct, section_levels
+from orchestra.mocap.natnet import MocapFrame
+from orchestra.mocap.sim import RATE_HZ, SimulatedConductor
+from orchestra.mocap.wand import WandPose, WandTracker
+
+
+def perform(bpm: float, seconds: float, *, seed: int = 1, start: float = 0.0):
+    """Run the simulated conductor through the real tracking and gesture code."""
+    conductor = SimulatedConductor(lambda _: None, seed=seed)
+    conductor.bpm = bpm
+    tracker, analyzer = WandTracker(), GestureAnalyzer()
+    dt = 1.0 / RATE_HZ
+    results = []
+    for i in range(int(seconds * RATE_HZ)):
+        t = start + i * dt
+        pose = tracker.update(t, conductor.markers_at(t, dt))
+        if pose:
+            results.append(analyzer.update(pose))
+    return results
+
+
+@pytest.mark.parametrize("bpm", [60, 72, 96, 120, 144])
+def test_tempo_is_recovered_from_a_conducted_pattern(bpm):
+    features = perform(bpm, 14.0)
+    assert features[-1].bpm == pytest.approx(bpm, rel=0.05)
+    assert features[-1].confidence > 0.5
+
+
+@pytest.mark.parametrize("bpm", [72, 96, 120])
+def test_every_beat_is_found_with_none_extra(bpm):
+    seconds = 14.0
+    features = perform(bpm, seconds, start=2.0)
+    beats = [f.beat for f in features if f.beat]
+    assert len(beats) == pytest.approx(seconds * bpm / 60, abs=2)
+
+
+def test_downbeat_is_recognised_by_its_larger_drop():
+    features = perform(96, 16.0)
+    beats = [f.beat for f in features if f.beat][8:]
+    downs = [b.depth for b in beats if b.number == 1]
+    others = [b.depth for b in beats if b.number != 1]
+    assert np.mean(downs) > np.mean(others)
+
+
+def test_second_beat_goes_to_the_conductors_left_and_third_to_their_right():
+    """Direction is how a section gets cued, so it must match the mapping."""
+    conductor = SimulatedConductor(lambda _: None, seed=1)
+    tracker, analyzer = WandTracker(), GestureAnalyzer()
+    dt = 1.0 / RATE_HZ
+    lateral_at_beat: dict[int, list[float]] = {2: [], 3: []}
+    conductor._phase = 0.0
+    for i in range(int(4.0 * 60 / conductor.bpm * RATE_HZ)):
+        pose = tracker.update(i * dt, conductor.markers_at(0.0, dt))
+        features = analyzer.update(pose)
+        beat = int(conductor._phase) + 1
+        if beat in lateral_at_beat and conductor._phase % 1 < 0.05:
+            lateral_at_beat[beat].append(features.lateral)
+    assert np.mean(lateral_at_beat[2]) < 0
+    assert np.mean(lateral_at_beat[3]) > 0
+
+
+def test_small_tremor_is_not_mistaken_for_a_beat():
+    detector = BeatDetector()
+    beats = 0
+    for i in range(2000):
+        t = i / 120
+        y = 1.3 + 0.004 * math.sin(t * 30)
+        vy = 0.004 * 30 * math.cos(t * 30)
+        beats += detector.update(t, y, vy) is not None
+    assert beats == 0
+
+
+def articulation_of(path, seconds: float = 8.0, jitter: float = 0.0004) -> float:
+    """Smoothness measured from a tip path given as t -> (lateral, height)."""
+    rng = np.random.default_rng(3)
+    analyzer = GestureAnalyzer()
+    dt = 1.0 / RATE_HZ
+    features = None
+    for i in range(int(seconds * RATE_HZ)):
+        t = i * dt
+        x, y = path(t)
+        tip = np.array((x, 1.3 + y, 0.5)) + rng.normal(0, jitter, 3)
+        butt = tip - np.array((0.0, 0.1, 0.3))
+        features = analyzer.update(WandPose(t, tip, butt, 2))
+    return features.smoothness
+
+
+def test_flowing_strokes_read_as_legato():
+    circle = lambda t: (0.2 * math.cos(math.tau * t), 0.2 * math.sin(math.tau * t))  # noqa: E731
+    stroke = lambda t: (0.0, 0.15 * math.sin(math.tau * 1.2 * t))  # noqa: E731
+    assert articulation_of(circle) > 0.85
+    assert articulation_of(stroke) > 0.7
+
+
+def test_short_flicks_with_rests_read_as_staccato():
+    def flick(t):
+        # A quick 90 ms dart each beat, then the wand waits.
+        phase = (t * 1.5) % 1.0
+        fall = min(1.0, phase / 0.135)
+        return 0.0, 0.2 * (1.0 - fall) if phase < 0.5 else 0.2 * ((phase - 0.5) / 0.5) ** 8
+
+    assert articulation_of(flick) < 0.3
+
+
+def test_articulation_is_not_confused_by_marker_noise():
+    circle = lambda t: (0.2 * math.cos(math.tau * t), 0.2 * math.sin(math.tau * t))  # noqa: E731
+    assert articulation_of(circle, jitter=0.001) > 0.7
+
+
+def test_one_euro_filter_steadies_noise_but_follows_real_motion():
+    rng = np.random.default_rng(0)
+    still_filter = OneEuroFilter()
+    still = [still_filter(rng.normal(0, 0.001, 3), 1 / 120)[0] for _ in range(500)]
+    assert np.std(still[100:]) < 0.0007
+
+    fast_filter = OneEuroFilter()
+    for i in range(120):
+        value = fast_filter(np.array((i * 2.0 / 120, 0, 0)), 1 / 120)
+    assert i * 2.0 / 120 - value[0] < 0.05
+
+
+def wand(t, *, beat=None, tracked=True, **fields):
+    return WandFeatures(t=t, tracked=tracked, beat=beat, **fields)
+
+
+def beat_at(t):
+    from orchestra.conductor.gesture import Beat
+
+    return Beat(t, 0.15, 1)
+
+
+def test_orchestra_enters_on_the_second_beat():
+    mapping, music = Mapping(), Music()
+    music = conduct(wand(0.0, beat=beat_at(0.0)), music, mapping, 0.01)
+    assert not music.playing
+    music = conduct(wand(0.6, beat=beat_at(0.6)), music, mapping, 0.01)
+    assert music.playing
+
+
+def test_stopping_the_gesture_releases_after_a_hold():
+    mapping, music = Mapping(), Music(playing=True, last_beat=0.0, last_seen=0.0, bpm=120)
+    assert conduct(wand(1.0), music, mapping, 0.01).playing
+    assert not conduct(wand(3.0), music, mapping, 0.01).playing
+
+
+def test_losing_the_wand_releases_within_the_grace_period():
+    mapping = Mapping()
+    music = Music(playing=True, last_beat=0.0, last_seen=0.0, bpm=120)
+    assert conduct(wand(0.5, tracked=False), music, mapping, 0.01).playing
+    assert not conduct(wand(mapping.lost_grace + 0.1, tracked=False), music, mapping, 0.01).playing
+
+
+def test_bigger_gestures_play_louder():
+    mapping = Mapping()
+
+    def level(size):
+        music = Music(playing=True, last_beat=0.0, last_seen=0.0)
+        for i in range(200):
+            t = i * 0.01
+            music.last_beat = t
+            music = conduct(wand(t, gesture_size=size), music, mapping, 0.01)
+        return music.dynamics
+
+    assert level(0.3) > 2 * level(0.05)
+
+
+def test_wand_position_steers_balance_and_register():
+    mapping, music = Mapping(), Music()
+    for i in range(300):
+        music = conduct(wand(i * 0.01, lateral=-1.0, height=1.0), music, mapping, 0.01)
+    assert music.balance == pytest.approx(-1.0, abs=0.02)
+    assert music.register == pytest.approx(1.0, abs=0.02)
+
+
+def test_tempo_stays_inside_the_configured_range():
+    mapping, music = Mapping(max_bpm=150), Music(bpm=150)
+    for i in range(500):
+        music = conduct(wand(i * 0.01, bpm=400.0, confidence=1.0), music, mapping, 0.01)
+    assert music.bpm <= 150
+
+
+def test_conduct_does_not_mutate_its_input():
+    music = Music()
+    conduct(wand(0.0, beat=beat_at(0.0), lateral=1.0), music, Mapping(), 0.1)
+    assert music == Music()
+
+
+def test_crossfade_keeps_loudness_constant():
+    for balance in np.linspace(-1, 1, 21):
+        reachy, gita = section_levels(float(balance))
+        assert reachy**2 + gita**2 == pytest.approx(1.0)
+    assert section_levels(-1.0)[1] == pytest.approx(0.0, abs=1e-9)
+    assert section_levels(1.0)[0] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_simulated_frames_flow_to_the_callback():
+    frames: list[MocapFrame] = []
+    conductor = SimulatedConductor(frames.append, seed=1)
+    conductor.start()
+    import time
+
+    time.sleep(0.1)
+    conductor.stop()
+    assert len(frames) > 3
+    assert len(frames[0].markers) == 2

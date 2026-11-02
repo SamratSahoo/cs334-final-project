@@ -1,0 +1,494 @@
+"""Reachy Mini: teleop, wand-following, and the daemon it depends on.
+
+The SDK talks to a daemon process, which owns the USB connection. The dashboard
+can start one, or use one already running, such as the Reachy Mini Control
+desktop app. A mockup daemon gives the real SDK path with no hardware.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import queue
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import deque
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+
+import numpy as np
+
+from ..conductor.gesture import Beat, WandFeatures
+from ..conductor.score import Music
+from ..conductor.sequencer import Note
+from ..config import DAEMON_LOG
+
+log = logging.getLogger(__name__)
+
+MODES = ("off", "teleop", "wand")
+
+# The daemon the dashboard starts uses its own port, because 8000 is a popular
+# default for other local servers. 8000 is still checked to find the desktop app.
+DASHBOARD_DAEMON_PORT = 8100
+DAEMON_PORTS = (DASHBOARD_DAEMON_PORT, 8000)
+
+DATASETS = {
+    "emotions": "pollen-robotics/reachy-mini-emotions-library",
+    "dances": "pollen-robotics/reachy-mini-dances-library",
+}
+
+CONTROL_HZ = 50.0
+TELEMETRY_HZ = 5.0
+
+# Inside the documented hardware limits, leaving margin for the expressive
+# motion added on top of the gaze.
+MAX_PITCH = math.radians(30)
+MAX_ROLL = math.radians(25)
+MAX_HEAD_YAW = math.radians(60)
+MAX_BODY_YAW = math.radians(70)
+MAX_ANTENNA = math.radians(80)
+MAX_LIFT = 0.02
+
+
+@dataclass(slots=True)
+class Pose:
+    yaw: float = 0.0
+    pitch: float = 0.0
+    roll: float = 0.0
+    lift: float = 0.0  # Metres.
+    body_yaw: float = 0.0
+    antenna_right: float = 0.0
+    antenna_left: float = 0.0
+
+    def clamped(self) -> "Pose":
+        return Pose(
+            yaw=_limit(self.yaw, MAX_HEAD_YAW),
+            pitch=_limit(self.pitch, MAX_PITCH),
+            roll=_limit(self.roll, MAX_ROLL),
+            lift=_limit(self.lift, MAX_LIFT),
+            body_yaw=_limit(self.body_yaw, MAX_BODY_YAW),
+            antenna_right=_limit(self.antenna_right, MAX_ANTENNA),
+            antenna_left=_limit(self.antenna_left, MAX_ANTENNA),
+        )
+
+
+def _limit(value: float, bound: float) -> float:
+    return max(-bound, min(bound, value))
+
+
+def _finite(value: object, default: float = 0.0) -> float:
+    number = float(value)  # type: ignore[arg-type]
+    return number if math.isfinite(number) else default
+
+
+def aim_at(
+    target: tuple[float, float, float],
+    head: tuple[float, float, float],
+    audience: tuple[float, float, float],
+) -> tuple[float, float]:
+    """(yaw, pitch) that point the head from ``head`` toward ``target``.
+
+    Reachy is taken to face the conductor, with +yaw to its left and +pitch
+    looking down, as the SDK defines them. Coordinates are the Y-up room frame.
+    """
+    to_audience = np.array((audience[0] - head[0], audience[2] - head[2]))
+    norm = float(np.linalg.norm(to_audience))
+    forward_xz = to_audience / norm if norm > 1e-6 else np.array((0.0, -1.0))
+    delta = np.array(target, dtype=float) - np.array(head, dtype=float)
+    ahead = delta[0] * forward_xz[0] + delta[2] * forward_xz[1]
+    # Left of a Y-up viewer facing (fx, fz) is (fz, -fx).
+    left = delta[0] * forward_xz[1] - delta[2] * forward_xz[0]
+    yaw = math.atan2(left, ahead)
+    pitch = -math.atan2(delta[1], math.hypot(ahead, left))
+    return yaw, pitch
+
+
+class Expression:
+    """Motion on top of the gaze: nods on beats, antenna flicks on its notes."""
+
+    NOD_DECAY = 0.16
+    FLICK_DECAY = 0.11
+
+    def __init__(self) -> None:
+        self.nod = 0.0
+        self.flick = 0.0
+        self.side = 1.0
+        self._upcoming: deque[tuple[float, float]] = deque(maxlen=256)
+
+    def hear_notes(self, notes: list[Note]) -> None:
+        for note in notes:
+            if note.section == "reachy" and note.voice in ("rhythm", "melody"):
+                self._upcoming.append((note.at, note.gain))
+
+    def on_beat(self, beat: Beat, music: Music) -> None:
+        emphasis = 1.0 if beat.number == 1 else 0.6
+        self.nod = max(self.nod, emphasis * (0.3 + 0.7 * music.dynamics))
+
+    def advance(self, now: float, dt: float) -> None:
+        self.nod *= math.exp(-dt / self.NOD_DECAY)
+        self.flick *= math.exp(-dt / self.FLICK_DECAY)
+        while self._upcoming and self._upcoming[0][0] <= now + 0.03:
+            _, gain = self._upcoming.popleft()
+            self.flick = min(1.0, self.flick + 0.25 + gain)
+            self.side = -self.side
+
+
+def wand_pose(
+    wand: WandFeatures,
+    music: Music,
+    expression: Expression,
+    head: tuple[float, float, float],
+    audience: tuple[float, float, float],
+) -> Pose:
+    """Reachy's pose while following the wand."""
+    yaw, pitch = aim_at(wand.tip, head, audience) if wand.tracked else (0.0, 0.0)
+    # The head leads and the body turns part way, as a person looks round.
+    body = 0.45 * yaw
+    lead = 0.35 + 0.65 * (1.0 - music.balance) / 2.0
+    flick = expression.flick * math.radians(55) * lead
+    return Pose(
+        yaw=yaw - body,
+        pitch=pitch + expression.nod * math.radians(11),
+        roll=expression.nod * expression.side * math.radians(5),
+        lift=0.012 * music.dynamics,
+        body_yaw=body,
+        antenna_right=expression.side * flick,
+        antenna_left=-expression.side * flick,
+    ).clamped()
+
+
+def http_json(url: str, method: str = "GET", timeout: float = 0.4) -> object | None:
+    request = urllib.request.Request(url, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    except (OSError, ValueError):
+        return None
+
+
+def find_daemon(ports: tuple[int, ...] = DAEMON_PORTS) -> tuple[int, dict] | None:
+    """Locate a running daemon, checking that it really is one.
+
+    Any local server can answer on these ports, so the reply has to identify
+    itself before the robot is assumed to be behind it.
+    """
+    for port in ports:
+        status = http_json(f"http://127.0.0.1:{port}/api/daemon/status", timeout=0.25)
+        if isinstance(status, dict) and status.get("type") == "daemon_status":
+            return port, status
+    return None
+
+
+class DaemonProcess:
+    """A daemon started by the dashboard and stopped along with it."""
+
+    def __init__(self) -> None:
+        self.process: subprocess.Popen | None = None
+        self.simulated = False
+
+    @property
+    def running(self) -> bool:
+        return self.process is not None and self.process.poll() is None
+
+    def start(self, simulate: bool) -> None:
+        if self.running:
+            return
+        command = [
+            str(Path(sys.executable).parent / "reachy-mini-daemon"),
+            "--no-media",
+            "--headless",
+            # The robot should not move until someone asks it to.
+            "--no-wake-up-on-start",
+            "--fastapi-port",
+            str(DASHBOARD_DAEMON_PORT),
+        ]
+        if simulate:
+            command += ["--mockup-sim", "--no-goto-sleep-on-stop"]
+        DAEMON_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with DAEMON_LOG.open("ab") as logfile:
+            self.process = subprocess.Popen(command, stdout=logfile, stderr=subprocess.STDOUT)
+        self.simulated = simulate
+
+    def stop(self) -> None:
+        if not self.running:
+            return
+        assert self.process is not None
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+        self.process = None
+
+
+class Reachy:
+    def __init__(self) -> None:
+        self.mode = "off"
+        self.daemon = DaemonProcess()
+        self.port: int | None = None
+        self.status: dict | None = None
+        self.present: dict | None = None
+        self.connected = False
+        self.error: str | None = None
+        self.message = ""
+        self.busy = False
+        self.moves: dict[str, list[str]] = {}
+        self.audience: tuple[float, float, float] = (0.0, 1.3, 0.5)
+        self.head: tuple[float, float, float] = (-0.8, 0.9, 2.0)
+        self.expression = Expression()
+
+        self._target = Pose()
+        self._teleop = Pose()
+        self._smoothed = Pose()
+        self._seeded = False
+        self._mini = None
+        self._jobs: queue.Queue = queue.Queue()
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+
+    def start(self) -> None:
+        self._stop.clear()
+        for target, name in ((self._control_loop, "reachy-ctl"), (self._telemetry_loop, "reachy-tel")):
+            thread = threading.Thread(target=target, name=name, daemon=True)
+            thread.start()
+            self._threads.append(thread)
+
+    def stop(self) -> None:
+        self._stop.set()
+        for thread in self._threads:
+            thread.join(timeout=2)
+        self._threads.clear()
+        self._disconnect()
+        self.daemon.stop()
+
+    # Commands, from the engine thread.
+
+    def set_mode(self, mode: str) -> None:
+        if mode not in MODES:
+            raise ValueError(f"unknown mode {mode!r}")
+        if mode == "teleop":
+            # Start from where the robot is, so entering teleop never jumps.
+            self._teleop = self._present_pose() or Pose()
+        self._seeded = False
+        self.mode = mode
+
+    def set_teleop(self, **fields: float) -> None:
+        known = {key: _finite(value) for key, value in fields.items() if key in Pose.__slots__}
+        self._teleop = replace(self._teleop, **known).clamped()
+
+    def wake(self) -> None:
+        self._jobs.put(("wake", None))
+
+    def sleep(self) -> None:
+        self.mode = "off"
+        self._jobs.put(("sleep", None))
+
+    def center(self) -> None:
+        self._teleop = Pose()
+
+    def play_move(self, dataset: str, move: str) -> None:
+        self._jobs.put(("move", (dataset, move)))
+
+    def load_moves(self, dataset: str) -> None:
+        self._jobs.put(("list", dataset))
+
+    def emergency_stop(self) -> None:
+        self.mode = "off"
+        self._jobs.put(("cancel", None))
+
+    def start_daemon(self, simulate: bool) -> None:
+        existing = find_daemon()
+        if existing:
+            self.message = f"Using the daemon already running on port {existing[0]}"
+            return
+        self.error = None
+        try:
+            self.daemon.start(simulate)
+            self.message = "Starting the daemon"
+        except OSError as exc:
+            self.error = f"Could not start the daemon: {exc}"
+
+    def stop_daemon(self) -> None:
+        self.mode = "off"
+        self._disconnect()
+        self.daemon.stop()
+
+    # From the engine's tick.
+
+    def update(
+        self, now: float, dt: float, wand: WandFeatures, music: Music, notes: list[Note], beats: list[Beat]
+    ) -> None:
+        self.expression.hear_notes(notes)
+        for beat in beats:
+            self.expression.on_beat(beat, music)
+        self.expression.advance(now, dt)
+        if self.mode == "wand":
+            self._target = wand_pose(wand, music, self.expression, self.head, self.audience)
+
+    # Worker threads.
+
+    def _present_pose(self) -> Pose | None:
+        present = self.present
+        if not present:
+            return None
+        head = present.get("head_pose") or {}
+        antennas = present.get("antennas_position") or (0.0, 0.0)
+        return Pose(
+            yaw=_finite(head.get("yaw", 0.0)) - _finite(present.get("body_yaw", 0.0)),
+            pitch=_finite(head.get("pitch", 0.0)),
+            roll=_finite(head.get("roll", 0.0)),
+            lift=_finite(head.get("z", 0.0)),
+            body_yaw=_finite(present.get("body_yaw", 0.0)),
+            antenna_right=_finite(antennas[0]),
+            antenna_left=_finite(antennas[1]),
+        ).clamped()
+
+    def _connect(self, port: int) -> None:
+        from reachy_mini import ReachyMini
+
+        self._mini = ReachyMini(
+            connection_mode="localhost_only",
+            media_backend="no_media",
+            automatic_body_yaw=False,
+            port=port,
+            timeout=4.0,
+        )
+        self.connected = True
+        self.error = None
+        self.message = ""
+
+    def _disconnect(self) -> None:
+        mini, self._mini = self._mini, None
+        self.connected = False
+        if mini is not None:
+            try:
+                mini.client.disconnect()
+            except Exception:  # Already gone; nothing useful to do.
+                log.debug("Reachy disconnect failed", exc_info=True)
+
+    def _telemetry_loop(self) -> None:
+        period = 1.0 / TELEMETRY_HZ
+        while not self._stop.wait(period):
+            found = find_daemon()
+            if not found:
+                self.port = self.status = self.present = None
+                continue
+            self.port, self.status = found
+            state = http_json(f"http://127.0.0.1:{self.port}/api/state/full")
+            self.present = state if isinstance(state, dict) else None
+
+    def _run_job(self, job: str, argument: object) -> None:
+        mini = self._mini
+        self.busy = True
+        try:
+            if job == "wake" and mini:
+                mini.wake_up()
+            elif job == "sleep" and mini:
+                mini.goto_sleep()
+            elif job == "cancel" and mini:
+                mini.cancel_move()
+            elif job == "move" and self.port:
+                dataset, move = argument  # type: ignore[misc]
+                name = urllib.parse.quote(DATASETS[dataset], safe="/")
+                url = f"http://127.0.0.1:{self.port}/api/move/play/recorded-move-dataset/{name}/{urllib.parse.quote(move)}"
+                if http_json(url, "POST", timeout=30.0) is None:
+                    self.message = f"Could not play {move}. Moves download on first use, so check the network."
+            elif job == "list" and self.port:
+                name = urllib.parse.quote(DATASETS[str(argument)], safe="/")
+                url = f"http://127.0.0.1:{self.port}/api/move/recorded-move-datasets/list/{name}"
+                moves = http_json(url, timeout=60.0)
+                if isinstance(moves, list):
+                    self.moves[str(argument)] = sorted(moves)
+                else:
+                    self.message = "Could not list moves. They download on first use, so check the network."
+        finally:
+            self.busy = False
+            self._seeded = False
+
+    def _stream(self, dt: float) -> None:
+        from reachy_mini.utils import create_head_pose
+
+        target = (self._teleop if self.mode == "teleop" else self._target).clamped()
+        if not self._seeded:
+            self._smoothed = self._present_pose() or Pose()
+            self._seeded = True
+        # A short low-pass turns stepped input into motion that is kind to the
+        # motors, and bounds how hard a jumpy target can pull on them.
+        alpha = 1.0 - math.exp(-dt / 0.07)
+        current = asdict(self._smoothed)
+        for key, value in asdict(target).items():
+            current[key] += (value - current[key]) * alpha
+        self._smoothed = Pose(**current)
+
+        pose = self._smoothed
+        head = create_head_pose(
+            z=pose.lift,
+            roll=pose.roll,
+            pitch=pose.pitch,
+            yaw=pose.yaw + pose.body_yaw,
+            degrees=False,
+        )
+        assert self._mini is not None
+        self._mini.set_target(
+            head=head, antennas=[pose.antenna_right, pose.antenna_left], body_yaw=pose.body_yaw
+        )
+
+    def _control_loop(self) -> None:
+        period = 1.0 / CONTROL_HZ
+        while not self._stop.wait(period):
+            try:
+                status = self.status
+                ready = status is not None and status.get("state") == "running"
+                if not ready:
+                    if self.connected:
+                        self._disconnect()
+                    continue
+                if self._mini is None:
+                    assert self.port is not None
+                    self._connect(self.port)
+                try:
+                    job, argument = self._jobs.get_nowait()
+                except queue.Empty:
+                    if self.mode != "off":
+                        self._stream(period)
+                else:
+                    self._run_job(job, argument)
+            except Exception as exc:  # The SDK raises many types when the link drops.
+                log.warning("Reachy link error: %s", exc)
+                self.error = str(exc)
+                self._disconnect()
+                self._stop.wait(1.0)
+
+    def snapshot(self) -> dict:
+        status = self.status or {}
+        present = self.present or {}
+        head = present.get("head_pose") or {}
+        return {
+            "mode": self.mode,
+            "connected": self.connected,
+            "daemon": {
+                "found": self.status is not None,
+                "port": self.port,
+                "state": status.get("state"),
+                "simulated": bool(status.get("mockup_sim_enabled") or status.get("simulation_enabled")),
+                "ours": self.daemon.running,
+                "error": status.get("error"),
+            },
+            "motors": present.get("control_mode"),
+            "yaw": head.get("yaw"),
+            "pitch": head.get("pitch"),
+            "roll": head.get("roll"),
+            "bodyYaw": present.get("body_yaw"),
+            "antennas": present.get("antennas_position"),
+            "teleop": asdict(self._teleop),
+            "busy": self.busy,
+            "error": self.error,
+            "message": self.message,
+            "moves": self.moves,
+        }
