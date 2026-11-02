@@ -23,6 +23,7 @@ from .conductor.sequencer import ROOTS, SCALES, Note, Sequencer
 from .conductor.sounds import SoundBank
 from .config import GITA_ROBOTS, MOTIVE_ROOMS, Settings, save_settings
 from .mocap.natnet import MocapFrame, NatNetClient, StreamClock
+from .mocap.relay import RelayClient
 from .mocap.sim import SimulatedConductor
 from .mocap.wand import WandTracker
 from .robots.gita import Gita
@@ -107,7 +108,10 @@ class Engine:
         self._frame_times.clear()
         self.settings.mocap_source = kind
         if ip is not None:
-            self.settings.motive_ip = ip
+            if kind == "relay":
+                self.settings.relay_host = ip
+            else:
+                self.settings.motive_ip = ip
         if multicast is not None:
             self.settings.multicast = multicast
         if kind == "sim":
@@ -120,6 +124,8 @@ class Engine:
             except OSError as exc:
                 log.warning("Could not start NatNet: %s", exc)
                 self.source = None
+        elif kind == "relay" and self.settings.relay_host:
+            self.source = RelayClient(self.settings.relay_host, self.frames.append)
         if self.source:
             self.source.start()
         self.save()
@@ -218,6 +224,15 @@ class Engine:
                     "name": source.server.app_name,
                     "version": ".".join(map(str, source.server.app_version)),
                     "natnet": ".".join(map(str, source.server.natnet_version)),
+                }
+        elif isinstance(source, RelayClient):
+            snapshot["error"] = source.last_error
+            snapshot["serverIp"] = source.host
+            if source.connected:
+                snapshot["server"] = {
+                    "name": "Relay",
+                    "version": "",
+                    "natnet": source.natnet or "",
                 }
         return snapshot
 

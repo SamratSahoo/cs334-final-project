@@ -285,89 +285,135 @@ function MocapForm({ config, state }: { config: Config; state: Tick }) {
   const { settings, rooms } = config;
   const [room, setRoom] = useState(settings.motive_room);
   const [ip, setIp] = useState(settings.motive_ip);
+  const [relayHost, setRelayHost] = useState(settings.relay_host);
   const { probe, probing } = live;
   const selected = rooms.find((item) => item.id === room);
   const multicast = state.mocap.multicast;
-  const connect = (source: "sim" | "natnet", nextMulticast = multicast) =>
-    live.send({ type: "mocap.source", source, ip, multicast: nextMulticast });
+  const source = state.mocap.source;
+  const connect = (next: "sim" | "natnet" | "relay", nextMulticast = multicast) =>
+    live.send({
+      type: "mocap.source",
+      source: next,
+      ip: next === "relay" ? relayHost : ip,
+      multicast: nextMulticast,
+    });
 
   return (
     <Panel title="Motion capture">
       <div className="panel-body">
         <Segmented
           label="Mocap source"
-          value={state.mocap.source}
+          value={source}
           options={[
-            { value: "sim", label: "Simulated conductor" },
-            { value: "natnet", label: "Motive" },
+            { value: "sim", label: "Simulated" },
+            { value: "natnet", label: "Motive direct" },
+            { value: "relay", label: "Relay" },
           ]}
-          onChange={(source) => connect(source)}
+          onChange={(next) => connect(next)}
         />
-        <div className="field">
-          <label htmlFor="room">Room</label>
-          <select
-            id="room"
-            value={room}
-            onChange={(event) => {
-              const next = rooms.find((item) => item.id === event.target.value);
-              setRoom(event.target.value);
-              if (next?.ip) setIp(next.ip);
-            }}
-          >
-            {rooms.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.name}
-                {item.license ? ` (${item.license})` : ""}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div className="field">
-          <label htmlFor="motive-ip">Motive address</label>
-          <input
-            id="motive-ip"
-            type="text"
-            value={ip}
-            onChange={(event) => setIp(event.target.value)}
-          />
-        </div>
-        <div className="row">
-          <span className="label">Transmission</span>
-          <div className="grow">
-            <Segmented
-              label="Transmission type"
-              value={multicast ? "multicast" : "unicast"}
-              options={[
-                { value: "multicast", label: "Multicast" },
-                { value: "unicast", label: "Unicast" },
-              ]}
-              onChange={(value) => connect(state.mocap.source, value === "multicast")}
-            />
-          </div>
-        </div>
-        <div className="row">
-          <button
-            className="button"
-            disabled={probing || !ip}
-            onClick={() => {
-              live.probing = true;
-              live.send({ type: "mocap.probe", ip });
-            }}
-          >
-            {probing ? "Testing" : "Test connection"}
-          </button>
-          <button className="button" disabled={!ip} onClick={() => connect("natnet")}>
-            Connect
-          </button>
-        </div>
+
+        {source === "relay" ? (
+          <>
+            <div className="callout">
+              Use this when the laptop is on a different network than mocap (such as EE-IoT for
+              the robots). Run <span className="mono">mocap_relay.py</span> on the Motive computer
+              first — see the README — then enter that computer's address.
+            </div>
+            <div className="field">
+              <label htmlFor="relay-host">Motive computer address</label>
+              <input
+                id="relay-host"
+                type="text"
+                value={relayHost}
+                placeholder="e.g. 172.24.68.67"
+                onChange={(event) => setRelayHost(event.target.value)}
+              />
+            </div>
+            <div className="row">
+              <button
+                className="button"
+                disabled={probing || !relayHost}
+                onClick={() => {
+                  live.probing = true;
+                  live.send({ type: "mocap.probe", relay: true, ip: relayHost });
+                }}
+              >
+                {probing ? "Testing" : "Test relay"}
+              </button>
+              <button className="button" disabled={!relayHost} onClick={() => connect("relay")}>
+                Connect
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="field">
+              <label htmlFor="room">Room</label>
+              <select
+                id="room"
+                value={room}
+                onChange={(event) => {
+                  const next = rooms.find((item) => item.id === event.target.value);
+                  setRoom(event.target.value);
+                  if (next?.ip) setIp(next.ip);
+                }}
+              >
+                {rooms.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.name}
+                    {item.license ? ` (${item.license})` : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label htmlFor="motive-ip">Motive address</label>
+              <input id="motive-ip" type="text" value={ip} onChange={(event) => setIp(event.target.value)} />
+            </div>
+            <div className="row">
+              <span className="label">Transmission</span>
+              <div className="grow">
+                <Segmented
+                  label="Transmission type"
+                  value={multicast ? "multicast" : "unicast"}
+                  options={[
+                    { value: "multicast", label: "Multicast" },
+                    { value: "unicast", label: "Unicast" },
+                  ]}
+                  onChange={(value) => connect(source, value === "multicast")}
+                />
+              </div>
+            </div>
+            <div className="row">
+              <button
+                className="button"
+                disabled={probing || !ip}
+                onClick={() => {
+                  live.probing = true;
+                  live.send({ type: "mocap.probe", ip });
+                }}
+              >
+                {probing ? "Testing" : "Test connection"}
+              </button>
+              <button className="button" disabled={!ip} onClick={() => connect("natnet")}>
+                Connect
+              </button>
+            </div>
+          </>
+        )}
+
         {probe && (
           <Status level={probe.reachable ? "good" : "warning"}>
             {probe.reachable
-              ? `${probe.name} ${probe.version} answered, NatNet ${probe.natnet}.`
-              : `No answer from ${probe.ip}. Motive may be closed, or this network may not reach it.`}
+              ? source === "relay"
+                ? `Relay answered, forwarding NatNet ${probe.natnet}.`
+                : `${probe.name} ${probe.version} answered, NatNet ${probe.natnet}.`
+              : source === "relay"
+                ? `No relay at ${probe.ip}. Is mocap_relay.py running on the Motive computer?`
+                : `No answer from ${probe.ip}. Motive may be closed, or this network may not reach it.`}
           </Status>
         )}
-        {selected?.license === "Tracker" && (
+        {source !== "relay" && selected?.license === "Tracker" && (
           <div className="callout">
             This room has a Motive Tracker license. Confirm with staff that it streams individual
             markers, or use a room with Motive Unlimited.

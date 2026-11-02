@@ -37,6 +37,10 @@ class Settings:
     mocap_source: str = "sim"
     motive_room: str = "dance"
     motive_ip: str = "172.24.68.67"
+    # Address of the Motive PC running scripts/mocap_relay.py, for when the
+    # laptop is on a different network than mocap (the stream can't cross, but a
+    # laptop-opened TCP connection to the relay can).
+    relay_host: str = ""
     # Unicast by default: the laptop runs on EE-IoT to reach Gita, and multicast
     # does not route from there to the mocap subnet. Switch to multicast on the
     # Setup page if the laptop is on the same subnet as Motive (e.g. SRC).

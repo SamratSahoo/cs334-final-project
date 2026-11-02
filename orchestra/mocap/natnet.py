@@ -315,7 +315,7 @@ class NatNetClient:
         sock.setblocking(False)
         return sock
 
-    def _open_data_socket(self) -> socket.socket:
+    def _open_data_socket(self, join_multicast: bool) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if hasattr(socket, "SO_REUSEPORT"):
@@ -325,8 +325,9 @@ class NatNetClient:
         # Bind the group rather than the host address: on macOS a socket bound
         # to a unicast address never sees multicast traffic.
         sock.bind(("", self.data_port))
-        membership = socket.inet_aton(self.multicast_group) + socket.inet_aton(self.local_ip)
-        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
+        if join_multicast:
+            membership = socket.inet_aton(self.multicast_group) + socket.inet_aton(self.local_ip)
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, membership)
         sock.setblocking(False)
         return sock
 
@@ -335,10 +336,11 @@ class NatNetClient:
         data: socket.socket | None = None
         try:
             command = self._open_command_socket()
-            sockets = [command]
-            if self.multicast:
-                data = self._open_data_socket()
-                sockets.append(data)
+            # Listen on the data port in both modes. Multicast delivers frames to
+            # the group; unicast delivers them to this port directly. Only the
+            # multicast case joins the group.
+            data = self._open_data_socket(join_multicast=self.multicast)
+            sockets = [command, data]
             address = (self.server_ip, self.command_port)
             next_ping = 0.0
             while not self._stop.is_set():

@@ -161,8 +161,12 @@ class Hub:
             )
             self.broadcast_config()
         elif kind == "mocap.probe":
-            ip = str(message.get("ip") or engine.settings.motive_ip)
-            asyncio.create_task(self.in_worker("probe", _probe, ip))
+            if message.get("relay"):
+                host = str(message.get("ip") or engine.settings.relay_host)
+                asyncio.create_task(self.in_worker("probe", _probe_relay, host))
+            else:
+                ip = str(message.get("ip") or engine.settings.motive_ip)
+                asyncio.create_task(self.in_worker("probe", _probe, ip))
         elif kind == "mocap.upAxis":
             engine.set_up_axis(str(message["axis"]))
             self.broadcast_config()
@@ -245,6 +249,15 @@ class Hub:
             reachy.play_move(str(message["dataset"]), str(message["move"]))
         else:
             log.warning("Ignoring unknown message %r", kind)
+
+
+def _probe_relay(host: str) -> dict:
+    from .mocap.relay import probe_relay
+
+    info = probe_relay(host)
+    if info is None:
+        return {"ip": host, "reachable": False}
+    return {"ip": host, "reachable": True, "name": "Relay", "natnet": info["natnet"]}
 
 
 def _probe(ip: str) -> dict:

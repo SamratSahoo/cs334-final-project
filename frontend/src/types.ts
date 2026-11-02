@@ -7,7 +7,7 @@ export interface Tick {
   t: number;
   estop: boolean;
   mocap: {
-    source: "sim" | "natnet";
+    source: "sim" | "natnet" | "relay";
     fps: number;
     markers: Vec3[];
     frame: number;
@@ -139,7 +139,8 @@ export interface Sample {
 
 export interface Config {
   settings: {
-    mocap_source: "sim" | "natnet";
+    mocap_source: "sim" | "natnet" | "relay";
+    relay_host: string;
     motive_room: string;
     motive_ip: string;
     multicast: boolean;
