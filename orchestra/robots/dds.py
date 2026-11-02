@@ -150,8 +150,12 @@ class RosType:
 
 
 TWIST = "geometry_msgs/msg/Twist"
+# The course's Gita bridge uses example_interfaces/Bool for its stand and pair
+# commands. It is one bool on the wire, the same as std_msgs/Bool.
+EXAMPLE_BOOL = "example_interfaces/msg/Bool"
 MESSAGE_TYPES: dict[str, RosType] = {
     TWIST: RosType(TWIST, _Twist),
+    EXAMPLE_BOOL: RosType(EXAMPLE_BOOL, _Bool),
     "std_msgs/msg/String": RosType("std_msgs/msg/String", _String),
     "std_msgs/msg/Bool": RosType("std_msgs/msg/Bool", _Bool),
     "std_msgs/msg/Int32": RosType("std_msgs/msg/Int32", _Int32),

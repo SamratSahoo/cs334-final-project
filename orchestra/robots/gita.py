@@ -1,11 +1,17 @@
 """Gita: teleop, wand control, and the two ways of reaching the robot.
 
-Status of the real link: the transport is proven against a Foxy node, but the
-robot's own interface is not. Its control node (``gita_test``) lives only on the
-robodorm computer, so the velocity topic below is an unconfirmed default and the
-sit, stand, pair and unpair commands stay disabled until
-scripts/gita_probe.sh shows what they are. The dashboard's Scan button finds
-real topics from the laptop when it is on EE-IoT.
+The real interface was confirmed by discovery against the course's live Gita on
+2026-11-01. Its bridge node exposes, under the robot's namespace ``/gita_<id>``:
+
+    twist_cmd    geometry_msgs/Twist          drive velocity   (we publish)
+    standing_cmd example_interfaces/Bool       stand / sit      (we publish)
+    pairing_cmd  example_interfaces/Bool       pair / unpair    (we publish)
+    robot_twist / robot_pose / robot_standing / robot_paired    (robot reports)
+
+The boolean polarity (True = stand, True = pair) is inferred from the topic
+names; watch the robot the first time to confirm it. Publishing still goes
+through ``RosPublisherSet`` so the writer never crashes the robot's Foxy node;
+see ``orchestra/robots/dds.py``.
 """
 
 from __future__ import annotations
@@ -133,6 +139,14 @@ class DdsGita:
 
         self._twist = TWIST
         self.topic = settings.gita_velocity_topic.replace("{id}", str(settings.gita_robot))
+        # The stand and pair commands live beside the velocity topic, under the
+        # same robot namespace. From "/gita_1/twist_cmd" that is "/gita_1".
+        namespace = self.topic.rsplit("/", 1)[0]
+        self._standing_topic = f"{namespace}/standing_cmd"
+        self._pairing_topic = f"{namespace}/pairing_cmd"
+        # Only offer the buttons when the topic really is a Gita namespace, not a
+        # bare "/cmd_vel" where these sibling topics would not exist.
+        self._has_actions = bool(namespace) and "/twist_cmd" in self.topic
         self.verified = settings.gita_verified
         peers = [p.strip() for p in settings.gita_peers.split(",") if p.strip()]
         self.ros = RosPublisherSet(
@@ -157,7 +171,27 @@ class DdsGita:
             self.error = str(exc)
 
     def action(self, name: str) -> str:
-        return f"{name}: not available until the robot's command topics are confirmed"
+        from .dds import EXAMPLE_BOOL
+
+        if not self._has_actions:
+            return f"{name}: no Gita namespace on {self.topic}"
+        topic, value = {
+            "stand": (self._standing_topic, True),
+            "sit": (self._standing_topic, False),
+            "pair": (self._pairing_topic, True),
+            "unpair": (self._pairing_topic, False),
+        }[name]
+        try:
+            # A discrete command on volatile QoS can be missed if the robot is
+            # mid-handshake, so send it a few times over a moment.
+            for _ in range(5):
+                self.ros.publish_value(topic, EXAMPLE_BOOL, value)
+                time.sleep(0.02)
+            self.error = None
+            return f"Sent {name} to {topic}"
+        except RuntimeError as exc:
+            self.error = str(exc)
+            return f"{name} failed: {exc}"
 
     def status(self) -> dict:
         try:
@@ -178,7 +212,7 @@ class DdsGita:
             "listeners": self.listeners,
             "topic": self.topic,
             "verified": self.verified,
-            "actions": [],
+            "actions": list(ACTIONS) if self._has_actions else [],
         }
 
     def close(self) -> None:

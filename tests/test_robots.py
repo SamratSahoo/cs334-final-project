@@ -157,13 +157,73 @@ def test_simulated_gita_moves_along_its_heading_and_sits_still():
 def test_real_link_with_no_listener_says_so(monkeypatch):
     from orchestra.robots.gita import DdsGita
 
-    robot = DdsGita(Settings(gita_domain=91, gita_velocity_topic="/gita_{id}/cmd_vel", gita_robot=3))
+    robot = DdsGita(Settings(gita_domain=91, gita_velocity_topic="/gita_{id}/twist_cmd", gita_robot=3))
     status = robot.status()
     robot.close()
-    assert status["topic"] == "/gita_3/cmd_vel"
+    assert status["topic"] == "/gita_3/twist_cmd"
     assert status["ok"] is False
     assert "Nothing is listening" in status["detail"]
+    # The namespace is a Gita one, so the stand/pair buttons are offered.
+    assert status["actions"] == ["stand", "sit", "pair", "unpair"]
+
+
+def test_a_bare_velocity_topic_offers_no_stand_or_pair():
+    from orchestra.robots.gita import DdsGita
+
+    robot = DdsGita(Settings(gita_domain=96, gita_velocity_topic="/cmd_vel"))
+    status = robot.status()
+    assert robot.action("stand") == "stand: no Gita namespace on /cmd_vel"
     assert status["actions"] == []
+    robot.close()
+
+
+def test_stand_and_pair_reach_the_robots_command_topics():
+    """The confirmed Gita interface: Bool commands beside the twist topic."""
+    import time
+    from dataclasses import dataclass
+
+    from cyclonedds.domain import DomainParticipant
+    from cyclonedds.idl import IdlStruct
+    from cyclonedds.idl.annotations import final
+    from cyclonedds.qos import Policy, Qos
+    from cyclonedds.sub import DataReader
+    from cyclonedds.topic import Topic
+    from cyclonedds.util import duration
+
+    from orchestra.robots.gita import DdsGita
+
+    @dataclass
+    @final
+    class Bool(IdlStruct, typename="example_interfaces::msg::dds_::Bool_"):
+        data: bool = False
+
+    qos = Qos(
+        Policy.Reliability.Reliable(duration(milliseconds=100)),
+        Policy.History.KeepLast(10),
+        Policy.DataRepresentation(use_cdrv0_representation=True),
+    )
+    participant = DomainParticipant(97)
+    standing = DataReader(participant, Topic(participant, "rt/gita_1/standing_cmd", Bool), qos=qos)
+    pairing = DataReader(participant, Topic(participant, "rt/gita_1/pairing_cmd", Bool), qos=qos)
+
+    robot = DdsGita(Settings(gita_domain=97, gita_velocity_topic="/gita_{id}/twist_cmd", gita_robot=1))
+    # Let discovery match the readers before the discrete commands go out.
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and robot.ros.subscriber_count(
+        "/gita_1/standing_cmd", "example_interfaces/msg/Bool"
+    ) < 1:
+        time.sleep(0.02)
+
+    robot.action("stand")
+    robot.action("pair")
+    robot.action("sit")
+    time.sleep(0.2)
+    standings = [m.data for m in standing.take(N=50)]
+    pairings = [m.data for m in pairing.take(N=50)]
+    robot.close()
+
+    assert True in standings and False in standings  # stand then sit
+    assert pairings and all(pairings)  # pair is True
 
 
 def read_twists(domain, topic):

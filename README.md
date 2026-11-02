@@ -88,37 +88,35 @@ Control needs [safety training and crew membership](https://github.com/robots-an
 and the laptop must be on `EE-IoT`. No Docker or ROS is needed on the laptop: the
 dashboard speaks ROS 2's network protocol directly.
 
-**This link is not finished.** The transport is proven against a ROS 2 Foxy node,
-but the robot's own topics are not known yet, because the course's `gita_test`
-node exists only on the robodorm computer. To finish it, get
-[`scripts/gita_probe.sh`](scripts/gita_probe.sh) onto that computer. This repository
-is private, so sign in to GitHub in its browser and use **Download raw file**, or
-bring it on a USB stick. Then, with the robot on, run this from the folder holding
-`docker-compose.yaml`:
+The robot's interface is wired in and confirmed against the course's live Gita.
+Under the robot's namespace `/gita_<id>` (id 1 is Packard, 3 is Rosie):
 
-```bash
-docker compose up -d
-bash ~/Downloads/gita_probe.sh
-```
+| Topic | What it does |
+| --- | --- |
+| `/gita_1/twist_cmd` | Drive velocity |
+| `/gita_1/standing_cmd` | Stand / sit |
+| `/gita_1/pairing_cmd` | Pair / unpair |
 
-It writes `gita_probe_report.txt` to that folder, and only reads: it sends no
-drive commands and collects no passwords. Email the report to yourself to bring
-it back. Skim it first, since it includes the course's `gita_test` source, and
-keep it out of this repository if the course wants that source private.
+On the **Perform** page, switch Gita's link to **Real robot**, then choose a mode.
+The dashboard confirms it is reaching the robot by showing the matched listener
+count. The boolean polarity of stand and pair is inferred from the topic names,
+so watch the robot the first time and swap it in `orchestra/robots/gita.py` if a
+button does the opposite. If you ever use a different robot or setup, **Scan for
+ROS topics** on **Setup** rediscovers the interface, and
+[`scripts/gita_probe.sh`](scripts/gita_probe.sh), run on the robodorm computer,
+captures it in full.
 
-Or, from a laptop on `EE-IoT`, press **Scan for ROS topics** on **Setup**. If the
-robot takes a standard `Twist`, press **Drive with this** next to its topic.
-Stand, sit, pair and unpair stay disabled until their commands are known.
+### One network, not two
 
-### One laptop, two networks
+Good news from the room: `EE-IoT` can reach the mocap computers directly, so one
+Wi-Fi connection does both Gita and mocap. Join `EE-IoT`, point **Setup** at the
+room's Motive address, and you are set. ROS discovery and the mocap stream both
+work over it.
 
-Mocap streams on `SRC` and Gita is on `EE-IoT`, and one Wi-Fi card joins only one
-network. Options, best first:
-
-1. Use Wi-Fi for one and a USB Ethernet adapter for the other. The mocap notes
-   allow a wired `SRC` connection, once staff register that adapter's MAC address.
-2. If `EE-IoT` can reach the Motive PC, stay on `EE-IoT` and use Unicast. The
-   probe script tests this route.
+If a future setup blocks that route, the fallbacks are a USB Ethernet adapter on
+`SRC` for mocap (staff must register its MAC address), or, if ROS discovery is
+blocked but the robot is reachable, entering the robot's address under **Robot
+addresses** on **Setup** to use unicast discovery.
 
 ## Safety
 

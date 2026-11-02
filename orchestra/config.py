@@ -53,9 +53,9 @@ class Settings:
     gita_domain: int = 0
     gita_interface: str = ""
     gita_peers: str = ""
-    # Not yet confirmed against the real robot. See scripts/gita_probe.sh.
-    gita_velocity_topic: str = "/cmd_vel"
-    gita_verified: bool = False
+    # Confirmed against the course's live Gita on 2026-11-01. {id} is the robot.
+    gita_velocity_topic: str = "/gita_{id}/twist_cmd"
+    gita_verified: bool = True
     gita_max_speed: float = 0.5
     gita_wand_style: str = "dance"
 
