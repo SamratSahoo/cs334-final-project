@@ -90,13 +90,21 @@ dashboard speaks ROS 2's network protocol directly.
 
 **This link is not finished.** The transport is proven against a ROS 2 Foxy node,
 but the robot's own topics are not known yet, because the course's `gita_test`
-node exists only on the robodorm computer. To finish it, run this there with the
-robot on:
+node exists only on the robodorm computer. To finish it, get
+[`scripts/gita_probe.sh`](scripts/gita_probe.sh) onto that computer. This repository
+is private, so sign in to GitHub in its browser and use **Download raw file**, or
+bring it on a USB stick. Then, with the robot on, run this from the folder holding
+`docker-compose.yaml`:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/SamratSahoo/cs334-final-project/main/scripts/gita_probe.sh
-bash gita_probe.sh
+docker compose up -d
+bash ~/Downloads/gita_probe.sh
 ```
+
+It writes `gita_probe_report.txt` to that folder, and only reads: it sends no
+drive commands and collects no passwords. Email the report to yourself to bring
+it back. Skim it first, since it includes the course's `gita_test` source, and
+keep it out of this repository if the course wants that source private.
 
 Or, from a laptop on `EE-IoT`, press **Scan for ROS topics** on **Setup**. If the
 robot takes a standard `Twist`, press **Drive with this** next to its topic.
