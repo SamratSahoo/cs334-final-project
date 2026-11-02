@@ -203,7 +203,6 @@ class DaemonProcess:
             return
         command = [
             str(Path(sys.executable).parent / "reachy-mini-daemon"),
-            "--no-media",
             "--headless",
             # The robot should not move until someone asks it to.
             "--no-wake-up-on-start",
@@ -211,7 +210,13 @@ class DaemonProcess:
             str(DASHBOARD_DAEMON_PORT),
         ]
         if simulate:
-            command += ["--mockup-sim", "--no-goto-sleep-on-stop"]
+            # A mockup has no speaker or camera, so skip media entirely.
+            command += ["--mockup-sim", "--no-media", "--no-goto-sleep-on-stop"]
+        # On the real robot media stays ON: recorded moves (dances, emotions) carry
+        # sound the daemon plays through the robot's speaker, and --no-media would
+        # silence them. Our SDK client is still no_media, so it never fights the
+        # daemon for the camera or audio devices. Enabling media does make the
+        # daemon depend on the camera at startup.
         DAEMON_LOG.parent.mkdir(parents=True, exist_ok=True)
         with DAEMON_LOG.open("ab") as logfile:
             self.process = subprocess.Popen(command, stdout=logfile, stderr=subprocess.STDOUT)

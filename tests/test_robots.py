@@ -452,3 +452,28 @@ def test_find_daemon_honors_an_overridden_port_list(monkeypatch):
     monkeypatch.setattr(module, "http_json", lambda url, **k: {"type": "daemon_status"} if ":8123/" in url else None)
     found = module.find_daemon()
     assert found and found[0] == 8123
+
+
+def test_real_daemon_keeps_media_so_dances_have_sound(monkeypatch):
+    """Recorded moves play audio through the daemon, which --no-media would mute."""
+    import orchestra.robots.reachy as module
+
+    captured: dict = {}
+
+    class FakePopen:
+        def __init__(self, command, **kwargs):
+            captured["cmd"] = command
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(module.subprocess, "Popen", FakePopen)
+    daemon = module.DaemonProcess()
+
+    daemon.start(simulate=False)
+    assert "--no-media" not in captured["cmd"]  # real robot: speaker stays on
+    assert "--headless" in captured["cmd"] and "--no-wake-up-on-start" in captured["cmd"]
+
+    daemon.process = None  # let it "start" again
+    daemon.start(simulate=True)
+    assert "--no-media" in captured["cmd"] and "--mockup-sim" in captured["cmd"]
