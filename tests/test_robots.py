@@ -399,3 +399,56 @@ def test_a_server_that_is_not_a_daemon_is_not_mistaken_for_one(monkeypatch):
 
 def test_http_json_returns_none_when_nothing_is_listening():
     assert http_json("http://127.0.0.1:9/nothing", timeout=0.05) is None
+
+
+class _FakeMini:
+    def __init__(self) -> None:
+        self.enabled: bool | None = None
+        self.enable_calls = 0
+        self.disable_calls = 0
+
+    def enable_motors(self) -> None:
+        self.enabled = True
+        self.enable_calls += 1
+
+    def disable_motors(self) -> None:
+        self.enabled = False
+        self.disable_calls += 1
+
+
+def test_torque_is_enabled_once_and_not_re_sent():
+    """Without this the robot stays limp: the daemon accepts poses and never moves."""
+    from orchestra.robots.reachy import Reachy
+
+    reachy = Reachy()
+    fake = _FakeMini()
+    reachy._mini = fake
+
+    reachy._set_torque(True)
+    assert fake.enabled is True and fake.enable_calls == 1
+    reachy._set_torque(True)  # Already on: must not re-send every tick.
+    assert fake.enable_calls == 1
+
+    reachy._set_torque(False)
+    assert fake.enabled is False and fake.disable_calls == 1
+
+
+def test_enabling_torque_reseeds_the_smoother():
+    """enable_motors pins the target to the present pose, so smoothing must reset."""
+    from orchestra.robots.reachy import Reachy
+
+    reachy = Reachy()
+    reachy._mini = _FakeMini()
+    reachy._seeded = True
+    reachy._set_torque(True)
+    assert reachy._seeded is False
+
+
+def test_find_daemon_honors_an_overridden_port_list(monkeypatch):
+    """Regression: the default must not bind at import, or tests hit a real robot."""
+    import orchestra.robots.reachy as module
+
+    monkeypatch.setattr(module, "DAEMON_PORTS", (8123,))
+    monkeypatch.setattr(module, "http_json", lambda url, **k: {"type": "daemon_status"} if ":8123/" in url else None)
+    found = module.find_daemon()
+    assert found and found[0] == 8123

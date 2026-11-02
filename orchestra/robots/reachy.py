@@ -172,13 +172,15 @@ def http_json(url: str, method: str = "GET", timeout: float = 0.4) -> object | N
         return None
 
 
-def find_daemon(ports: tuple[int, ...] = DAEMON_PORTS) -> tuple[int, dict] | None:
+def find_daemon(ports: tuple[int, ...] | None = None) -> tuple[int, dict] | None:
     """Locate a running daemon, checking that it really is one.
 
     Any local server can answer on these ports, so the reply has to identify
-    itself before the robot is assumed to be behind it.
+    itself before the robot is assumed to be behind it. ``ports`` reads the
+    module global when omitted, rather than binding it as a default, so a test
+    can point this away from a real robot's port.
     """
-    for port in ports:
+    for port in ports or DAEMON_PORTS:
         status = http_json(f"http://127.0.0.1:{port}/api/daemon/status", timeout=0.25)
         if isinstance(status, dict) and status.get("type") == "daemon_status":
             return port, status
@@ -247,6 +249,7 @@ class Reachy:
         self._teleop = Pose()
         self._smoothed = Pose()
         self._seeded = False
+        self._torque_on = False
         self._mini = None
         self._jobs: queue.Queue = queue.Queue()
         self._stop = threading.Event()
@@ -366,11 +369,29 @@ class Reachy:
     def _disconnect(self) -> None:
         mini, self._mini = self._mini, None
         self.connected = False
+        self._torque_on = False
         if mini is not None:
             try:
                 mini.client.disconnect()
             except Exception:  # Already gone; nothing useful to do.
                 log.debug("Reachy disconnect failed", exc_info=True)
+
+    def _set_torque(self, on: bool) -> None:
+        """Turn the motors on (stiff) or off (limp).
+
+        Without this the robot stays limp: the daemon starts with torque off,
+        accepts every pose, reports success, and never moves. enable_motors pins
+        the target to the present pose, so the robot holds where it is rather
+        than snapping; re-seeding the smoother keeps the first command gentle.
+        """
+        if on == self._torque_on or self._mini is None:
+            return
+        if on:
+            self._mini.enable_motors()
+        else:
+            self._mini.disable_motors()
+        self._torque_on = on
+        self._seeded = False
 
     def _telemetry_loop(self) -> None:
         period = 1.0 / TELEMETRY_HZ
@@ -388,9 +409,11 @@ class Reachy:
         self.busy = True
         try:
             if job == "wake" and mini:
+                self._set_torque(True)  # wake_up plays a pose but leaves torque off.
                 mini.wake_up()
             elif job == "sleep" and mini:
                 mini.goto_sleep()
+                self._set_torque(False)  # Relax once it has lowered its head.
             elif job == "cancel" and mini:
                 mini.cancel_move()
             elif job == "move" and self.port:
@@ -456,6 +479,12 @@ class Reachy:
                     job, argument = self._jobs.get_nowait()
                 except queue.Empty:
                     if self.mode != "off":
+                        # Torque may be off (fresh daemon, or after sleep), or
+                        # may have been turned off from elsewhere; re-enable so
+                        # the robot actually moves, not just reports that it did.
+                        if (self.present or {}).get("control_mode") == "disabled":
+                            self._torque_on = False
+                        self._set_torque(True)
                         self._stream(period)
                 else:
                     self._run_job(job, argument)
