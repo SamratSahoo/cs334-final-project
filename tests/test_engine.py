@@ -107,6 +107,44 @@ def test_dropped_frames_are_counted(engine):
     assert engine.dropped_frames == 3
 
 
+def shake(engine, freq=5.0, amplitude=0.2, seconds=1.5, start=100.0):
+    """Feed fast vertical wand shakes through the engine, like a flourish gesture."""
+    import math
+
+    frames = int(seconds * RATE_HZ)
+    for i in range(frames):
+        t = start + i * DT
+        y = 1.3 + amplitude * math.sin(2 * math.pi * freq * t)
+        markers = [Marker(1, 0.0, y + 0.05, 0.5), Marker(2, 0.0, y - 0.05, 0.4)]
+        engine.frames.append(MocapFrame(i + 1, markers, received_at=t))
+        engine.tick(t)
+    return start + frames * DT
+
+
+def test_fast_shake_triggers_a_flourish_when_conducting(engine):
+    engine.gita.set_mode("wand")
+    engine.reachy.set_mode("wand")
+    shake(engine)
+    assert engine.gita.spinning
+    assert ("flourish_dance", None) in list(engine.reachy._jobs.queue)
+    assert engine.last_flourish is not None
+    assert engine.snapshot(engine.wand.t)["flourish"] is True
+
+
+def test_no_flourish_when_the_robots_are_off(engine):
+    shake(engine)  # robots default to off
+    assert not engine.gita.spinning
+    assert engine.last_flourish is None
+
+
+def test_gentle_conducting_does_not_flourish(engine):
+    engine.gita.set_mode("wand")
+    engine.reachy.set_mode("wand")
+    shake(engine, freq=1.5, amplitude=0.15, seconds=4.0)
+    assert not engine.gita.spinning
+    assert engine.last_flourish is None
+
+
 def test_emergency_stop_reaches_both_robots(engine):
     engine.gita.set_mode("wand")
     engine.reachy.set_mode("wand")

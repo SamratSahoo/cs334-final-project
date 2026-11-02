@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import queue
+import random
 import subprocess
 import sys
 import threading
@@ -322,6 +323,10 @@ class Reachy:
     def load_moves(self, dataset: str) -> None:
         self._jobs.put(("list", dataset))
 
+    def flourish_dance(self) -> None:
+        """Play a dance in response to a conductor's flourish gesture."""
+        self._jobs.put(("flourish_dance", None))
+
     def emergency_stop(self) -> None:
         self.mode = "off"
         self._jobs.put(("cancel", None))
@@ -452,6 +457,24 @@ class Reachy:
                     self.moves[str(argument)] = sorted(moves)
                 else:
                     self.message = "Could not list moves. They download on first use, so check the network."
+            elif job == "flourish_dance" and self.port:
+                name = urllib.parse.quote(DATASETS["dances"], safe="/")
+                moves = self.moves.get("dances")
+                if not moves:
+                    listed = http_json(
+                        f"http://127.0.0.1:{self.port}/api/move/recorded-move-datasets/list/{name}",
+                        timeout=60.0,
+                    )
+                    moves = sorted(listed) if isinstance(listed, list) else []
+                    self.moves["dances"] = moves
+                if moves:
+                    move = random.choice(moves)
+                    self.message = f"Dancing: {move}"
+                    url = f"http://127.0.0.1:{self.port}/api/move/play/recorded-move-dataset/{name}/{urllib.parse.quote(move)}"
+                    if http_json(url, "POST", timeout=30.0) is None:
+                        self.message = f"Could not play {move} (dances download on first use)."
+                else:
+                    self.message = "No dances available to play."
         finally:
             self.busy = False
             self._seeded = False

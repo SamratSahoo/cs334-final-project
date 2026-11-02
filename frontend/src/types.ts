@@ -6,6 +6,7 @@ export type Vec3 = [number, number, number];
 export interface Tick {
   t: number;
   estop: boolean;
+  flourish: boolean;
   mocap: {
     source: "sim" | "natnet" | "relay";
     fps: number;
@@ -158,6 +159,7 @@ export interface Config {
     gita_verified: boolean;
     gita_max_speed: number;
     gita_wand_style: string;
+    gita_spin_rotations: number;
     meter: number;
     scale: string;
     root: string;

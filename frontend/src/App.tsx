@@ -24,6 +24,11 @@ function Banners() {
           Stopped. Robots will not move until you press Clear stop.
         </div>
       )}
+      {state?.flourish && !state.estop && (
+        <div className="banner flourish" role="status">
+          ✨ Flourish — Gita spins, Reachy dances
+        </div>
+      )}
       {notice && <div className="banner info">{notice}</div>}
     </div>
   );

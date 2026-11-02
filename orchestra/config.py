@@ -65,6 +65,7 @@ class Settings:
     gita_verified: bool = True
     gita_max_speed: float = 0.5
     gita_wand_style: str = "dance"
+    gita_spin_rotations: int = 5  # Spins when a flourish gesture fires.
 
     meter: int = 4
     scale: str = "minor pentatonic"

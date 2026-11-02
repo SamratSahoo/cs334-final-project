@@ -240,6 +240,21 @@ export function GitaPanel() {
         />
 
         <div className="row">
+          <span className="label grow">Flourish spin (fast up-down shakes)</span>
+          <input
+            type="number"
+            style={{ width: 64 }}
+            min={1}
+            max={12}
+            value={config.settings.gita_spin_rotations}
+            onChange={(event) =>
+              live.send({ type: "gita.set", spinRotations: Number(event.target.value) })
+            }
+          />
+          <span className="label">spins</span>
+        </div>
+
+        <div className="row">
           {["stand", "sit", "pair", "unpair"].map((action) => (
             <button
               key={action}

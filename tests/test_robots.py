@@ -166,6 +166,60 @@ def test_invalid_mode_is_refused():
         make_gita().set_mode("ludicrous")
 
 
+def spin_to_completion(gita, dt=0.02):
+    turned, t = 0.0, 0.0
+    for _ in range(4000):
+        gita.update(dt, t, WandFeatures(t=0.0), Music())
+        turned += abs(gita.gate.output[1]) * dt
+        t += dt
+        if not gita.spinning:
+            break
+    return turned
+
+
+def test_flourish_spins_about_the_requested_number_of_turns():
+    gita = Gita(Settings(gita_spin_rotations=5))
+    gita.set_mode("wand")
+    assert gita.flourish_spin() is True
+    turned = spin_to_completion(gita)
+    assert turned == pytest.approx(5 * 2 * math.pi, rel=0.1)
+    assert not gita.spinning
+    # It then decelerates to a stop over the next moment.
+    for _ in range(60):
+        gita.update(0.02, 0.0, WandFeatures(t=0.0), Music())
+    assert gita.gate.output == pytest.approx((0.0, 0.0), abs=0.05)
+
+
+def test_flourish_spin_turns_faster_than_driving_but_within_the_spin_cap():
+    gita = Gita(Settings())
+    gita.set_mode("wand")
+    gita.flourish_spin()
+    t = 0.0
+    for _ in range(200):  # let it reach cruising spin speed
+        gita.update(0.02, t, WandFeatures(t=0.0), Music())
+        t += 0.02
+    assert gita.gate.output[1] > gita.gate.limits.max_angular
+    assert gita.gate.output[1] <= gita.gate.limits.max_spin_angular + 1e-6
+
+
+def test_emergency_stop_cancels_a_spin():
+    gita = Gita(Settings())
+    gita.set_mode("wand")
+    gita.flourish_spin()
+    gita.update(0.02, 0.0, WandFeatures(t=0.0), Music())
+    gita.emergency_stop()
+    assert not gita.spinning
+    assert gita.gate.output == (0.0, 0.0)
+
+
+def test_flourish_spin_is_refused_when_off_or_stopped():
+    assert make_gita().flourish_spin() is False  # mode off
+    gita = make_gita()
+    gita.set_mode("wand")
+    gita.emergency_stop()
+    assert gita.flourish_spin() is False
+
+
 def test_simulated_gita_moves_along_its_heading_and_sits_still():
     robot = SimulatedGita()
     robot.heading = 0.0

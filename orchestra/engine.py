@@ -63,6 +63,7 @@ class Engine:
         self.frames: deque[MocapFrame] = deque(maxlen=2048)
         self.wand = WandFeatures(t=0.0)
         self.estopped = False
+        self.last_flourish: float | None = None
 
         self.latest_markers: list[list[float]] = []
         self.frame_number = 0
@@ -150,6 +151,8 @@ class Engine:
         self.wand = self.analyzer.update(pose) if pose else self.analyzer.lost(t)
         if self.wand.beat:
             self._pending_beats.append(self.wand.beat)
+        if self.wand.flourish:
+            self._fire_flourish(t)
 
         dt = 0.0 if previous_t is None else max(0.0, t - previous_t)
         self.music = conduct(self.wand, self.music, self.mapping, dt)
@@ -161,6 +164,21 @@ class Engine:
             for m in frame.markers[:MAX_DRAWN_MARKERS]
         ]
         return t
+
+    def _fire_flourish(self, t: float) -> None:
+        """A flourish gesture: spin Gita and send Reachy into a dance.
+
+        Only acts on robots that are following the wand, so it never surprises a
+        robot that is off or under manual control.
+        """
+        acted = False
+        if self.gita.mode == "wand" and self.gita.flourish_spin():
+            acted = True
+        if self.reachy.mode == "wand":
+            self.reachy.flourish_dance()
+            acted = True
+        if acted:
+            self.last_flourish = t
 
     def tick(self, now: float) -> None:
         dt = TICK_SECONDS if self._last_tick is None else now - self._last_tick
@@ -243,6 +261,7 @@ class Engine:
         return {
             "t": now,
             "estop": self.estopped,
+            "flourish": self.last_flourish is not None and now - self.last_flourish < 2.5,
             "mocap": self._mocap_snapshot(now),
             "wand": {
                 "tracked": wand.tracked,
@@ -374,6 +393,9 @@ class Engine:
         if "velocityTopic" in values:
             settings.gita_velocity_topic = str(values["velocityTopic"]).strip()
             settings.gita_verified = bool(values.get("verified", False))
+        if "spinRotations" in values:
+            settings.gita_spin_rotations = max(1, min(12, int(values["spinRotations"])))
+            self.gita._spin_rotations = settings.gita_spin_rotations
         self.save()
         # Re-open so changes reach a live link, from a stop.
         if self.gita.link.kind == "dds":

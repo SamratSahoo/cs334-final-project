@@ -197,6 +197,12 @@ select {
   color: var(--ink-2);
 }
 
+.banner.flourish {
+  background: var(--violet, #6250d6);
+  color: #fff;
+  font-weight: 600;
+}
+
 /* Layout */
 
 .perform {

@@ -65,6 +65,39 @@ def test_second_beat_goes_to_the_conductors_left_and_third_to_their_right():
     assert np.mean(lateral_at_beat[3]) > 0
 
 
+def test_flourish_fires_on_fast_shakes_not_on_conducting():
+    from orchestra.conductor.gesture import FlourishDetector
+
+    def fires(freq, amplitude, seconds):
+        detector = FlourishDetector()
+        count = 0
+        dt = 1 / 120
+        for i in range(int(seconds / dt)):
+            t = i * dt
+            vy = amplitude * 2 * math.pi * freq * math.cos(2 * math.pi * freq * t)
+            if detector.update(t, vy):
+                count += 1
+        return count
+
+    assert fires(1.5, 0.15, 4) == 0  # gentle conducting
+    assert fires(2.0, 0.18, 4) == 0  # brisk conducting, still not a flourish
+    assert fires(5.0, 0.20, 1.2) >= 1  # a deliberate fast shake
+
+
+def test_flourish_cooldown_limits_repeats():
+    from orchestra.conductor.gesture import FlourishDetector
+
+    detector = FlourishDetector()
+    count = 0
+    dt = 1 / 120
+    for i in range(int(6.0 / dt)):  # 6 s of continuous fast shaking
+        t = i * dt
+        vy = 0.2 * 2 * math.pi * 5.0 * math.cos(2 * math.pi * 5.0 * t)
+        if detector.update(t, vy):
+            count += 1
+    assert 1 <= count <= 2  # the cooldown stops it firing every shake
+
+
 def test_small_tremor_is_not_mistaken_for_a_beat():
     detector = BeatDetector()
     beats = 0

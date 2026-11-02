@@ -243,6 +243,8 @@ class Gita:
         self.message = ""
         self.link_error: str | None = None
         self._last_active = -math.inf
+        self._spin_remaining = 0.0  # Radians left in a flourish spin.
+        self._spin_rotations = max(1, int(settings.gita_spin_rotations))
 
     def connect(self, kind: str) -> None:
         """Swap between the simulator and the real robot, always from a stop."""
@@ -294,6 +296,7 @@ class Gita:
 
     def emergency_stop(self) -> None:
         self.mode = "off"
+        self._spin_remaining = 0.0
         self.gate.emergency_stop()
         self.link.drive(0.0, 0.0, 0.0)
         self._last_active = time.monotonic()
@@ -301,12 +304,33 @@ class Gita:
     def release(self) -> None:
         self.gate.release()
 
+    def flourish_spin(self) -> bool:
+        """Start a spin-in-place flourish. Returns False if it can't right now."""
+        if self.gate.stopped or self.mode == "off":
+            return False
+        self._spin_remaining = self._spin_rotations * 2.0 * math.pi
+        self.message = f"Spinning {self._spin_rotations}x"
+        return True
+
+    @property
+    def spinning(self) -> bool:
+        return self._spin_remaining > 0.0
+
     def update(self, dt: float, now: float, wand: WandFeatures, music: Music) -> None:
-        if self.mode == "wand":
+        if self._spin_remaining > 0.0:
+            # A flourish spin overrides normal control until it has turned enough.
+            self.gate.command(0.0, self.gate.limits.max_spin_angular, now=now, spin=True)
+        elif self.mode == "wand":
             command = wand_drive(wand, music, self.style, self.gate.limits, now)
             if command is not None:
                 self.gate.command(*command, now=now)
         linear, angular = self.gate.step(dt, now=now)
+
+        if self._spin_remaining > 0.0:
+            self._spin_remaining -= abs(angular) * dt
+            if self._spin_remaining <= 0.0:
+                self._spin_remaining = 0.0
+                self.gate.command(0.0, 0.0, now=now)
 
         if self.mode != "off" or self.gate.moving:
             self._last_active = now

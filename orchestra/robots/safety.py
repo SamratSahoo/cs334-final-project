@@ -21,6 +21,9 @@ from dataclasses import dataclass
 class DriveLimits:
     max_linear: float = 0.5  # m/s. Well below Gita's top speed, for indoor use.
     max_angular: float = 1.0  # rad/s.
+    # A spin flourish turns in place (no translation), so it is allowed to be
+    # brisker than ordinary turning while driving.
+    max_spin_angular: float = 2.5  # rad/s.
     linear_accel: float = 0.8  # m/s².
     angular_accel: float = 2.5  # rad/s².
     # A stop should be sharper than a start.
@@ -42,15 +45,18 @@ class DriveGate:
         self.limits = limits or DriveLimits()
         self.stopped = False  # Latched by the emergency stop.
         self._target = (0.0, 0.0)
+        self._spin = False
         self._stamp = -math.inf
         self.output = (0.0, 0.0)
         self.stale = True
 
-    def command(self, linear: float, angular: float, now: float | None = None) -> None:
+    def command(self, linear: float, angular: float, now: float | None = None, spin: bool = False) -> None:
         if not (math.isfinite(linear) and math.isfinite(angular)):
             # NaN slips through comparisons, so it would pass every clamp below.
             linear = angular = 0.0
         self._target = (linear, angular)
+        # A spin command may turn faster, but never translates faster.
+        self._spin = spin
         self._stamp = time.monotonic() if now is None else now
 
     def emergency_stop(self) -> None:
@@ -74,8 +80,9 @@ class DriveGate:
             return self.output
 
         linear, angular = (0.0, 0.0) if self.stale else self._target
+        angular_limit = limits.max_spin_angular if self._spin else limits.max_angular
         linear = max(-limits.max_linear, min(limits.max_linear, linear))
-        angular = max(-limits.max_angular, min(limits.max_angular, angular))
+        angular = max(-angular_limit, min(angular_limit, angular))
         self.output = (
             _approach(self.output[0], linear, limits.linear_accel, limits.linear_decel, dt),
             _approach(self.output[1], angular, limits.angular_accel, limits.angular_decel, dt),

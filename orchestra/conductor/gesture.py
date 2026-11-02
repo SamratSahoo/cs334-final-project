@@ -147,6 +147,50 @@ class BeatDetector:
         return self._last_beat
 
 
+class FlourishDetector:
+    """Fires on a deliberate burst of fast up-down shakes, as a trigger.
+
+    It counts sharp vertical direction reversals that each follow a *fast* swing.
+    Normal conducting, even brisk, stays below the speed bar, so it does not fire
+    by accident; a quick "shake the wand" does. A cooldown stops it repeating.
+    """
+
+    MIN_REVERSALS = 5  # ~3 up-down shakes.
+    WINDOW = 1.5  # Seconds; the shakes must be bunched together.
+    MIN_PEAK_SPEED = 3.0  # m/s vertical — faster than conducting ever is.
+    COOLDOWN = 6.0  # Seconds before it can fire again.
+
+    def __init__(self) -> None:
+        self._reversals: deque[float] = deque(maxlen=16)
+        self._last_sign = 0
+        self._peak = 0.0
+        self._last_fire = -1e9
+
+    def reset(self) -> None:
+        self._reversals.clear()
+        self._last_sign = 0
+        self._peak = 0.0
+
+    def update(self, t: float, vertical_speed: float) -> bool:
+        self._peak = max(self._peak, abs(vertical_speed))
+        sign = 1 if vertical_speed > 0.1 else (-1 if vertical_speed < -0.1 else 0)
+        if sign != 0 and self._last_sign != 0 and sign != self._last_sign:
+            # A direction change; count it only if the swing into it was fast.
+            if self._peak >= self.MIN_PEAK_SPEED:
+                self._reversals.append(t)
+            self._peak = 0.0
+        if sign != 0:
+            self._last_sign = sign
+        while self._reversals and t - self._reversals[0] > self.WINDOW:
+            self._reversals.popleft()
+        if len(self._reversals) >= self.MIN_REVERSALS and t - self._last_fire > self.COOLDOWN:
+            self._last_fire = t
+            self._reversals.clear()
+            self._peak = 0.0
+            return True
+        return False
+
+
 @dataclass(slots=True)
 class Calibration:
     """Where the conductor stands and which way they face."""
@@ -188,6 +232,7 @@ class WandFeatures:
     bpm: float | None = None
     confidence: float = 0.0
     beat: Beat | None = None
+    flourish: bool = False  # Fired by a deliberate burst of fast up-down shakes.
 
 
 def _ease(current: float, target: float, dt: float, tau: float) -> float:
@@ -210,6 +255,7 @@ class GestureAnalyzer:
     def __init__(self, meter: int = 4) -> None:
         self.calibration = Calibration()
         self.detector = BeatDetector(meter=meter)
+        self.flourish_detector = FlourishDetector()
         self.tip_filter = OneEuroFilter()
         self.butt_filter = OneEuroFilter()
         self._t: float | None = None
@@ -226,6 +272,7 @@ class GestureAnalyzer:
 
     def reset(self) -> None:
         self.detector.reset()
+        self.flourish_detector.reset()
         self.tip_filter.reset()
         self.butt_filter.reset()
         self._t = None
@@ -249,10 +296,12 @@ class GestureAnalyzer:
         butt = self.butt_filter(pose.butt, dt)
 
         beat = None
+        flourish = False
         if self._previous_tip is not None and dt > 0:
             velocity = (tip - self._previous_tip) / dt
             self._velocity = velocity
             beat = self.detector.update(pose.t, float(tip[1]), float(velocity[1]))
+            flourish = self.flourish_detector.update(pose.t, float(velocity[1]))
 
             speed = float(np.linalg.norm(velocity))
             self._energy = _ease(self._energy, min(1.0, speed / 2.2), dt, 0.25)
@@ -301,6 +350,7 @@ class GestureAnalyzer:
             bpm=self.detector.bpm,
             confidence=self.detector.confidence,
             beat=beat,
+            flourish=flourish,
         )
 
 
