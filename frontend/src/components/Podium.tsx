@@ -132,24 +132,28 @@ export function Podium() {
   const beatsPerBar = music.stepsPerBar / 4;
   const beat = Math.floor((music.step % music.stepsPerBar) / 4);
   const balancePercent = ((music.balance + 1) / 2) * 100;
-  const lead = music.balance < -0.15 ? "Reachy leads" : music.balance > 0.15 ? "Gita leads" : "Together";
+  const lead = music.balance < -0.15 ? "Drones lead" : music.balance > 0.15 ? "Gita leads" : "Together";
 
   return (
     <Panel
       title="Podium"
       className="podium-area"
       aside={
-        state.estop ? "Stopped" : music.playing ? "Playing" : wand.tracked ? "Waiting for a beat" : "Resting"
+        state.estop
+          ? "Stopped"
+          : `${music.playing ? "Conducting" : wand.tracked ? "Base music · beat to build" : "Base music"} · layer ${
+              music.layer
+            }/4 · ${music.section}`
       }
     >
       <div className="panel-body">
         <div className="tempo">
-          <span className="tempo-value">{Math.round(music.bpm)}</span>
+          <span className="tempo-value">{Math.round(music.tempo)}</span>
           <span className="tempo-unit">BPM</span>
         </div>
         <div className="beat-dots" role="img" aria-label={`Beat ${beat + 1} of ${beatsPerBar}`}>
           {Array.from({ length: beatsPerBar }, (_, i) => (
-            <div key={i} className={`beat-dot ${music.playing && i === beat ? "lit" : ""}`} />
+            <div key={i} className={`beat-dot ${!state.estop && i === beat ? "lit" : ""}`} />
           ))}
         </div>
 
@@ -180,7 +184,7 @@ export function Podium() {
             <div className="balance-thumb" style={{ left: `${balancePercent}%` }} />
           </div>
           <div className="balance-ends">
-            <span>Reachy</span>
+            <span>Drones</span>
             <span>Gita</span>
           </div>
         </div>

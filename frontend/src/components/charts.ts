@@ -7,6 +7,7 @@ export const INK = {
   grid: "#2c2c2a",
   axis: "#454541",
   reachy: "#3a8fd9",
+  drones: "#3a8fd9", // The drones took over the section that was Reachy's.
   gita: "#c9772a",
 };
 

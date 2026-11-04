@@ -8,7 +8,7 @@ export interface Tick {
   estop: boolean;
   flourish: boolean;
   mocap: {
-    source: "sim" | "natnet" | "relay";
+    source: "sim" | "natnet" | "relay" | "replay";
     fps: number;
     markers: Vec3[];
     frame: number;
@@ -50,6 +50,9 @@ export interface Tick {
     articulation: number;
     step: number;
     stepsPerBar: number;
+    tempo: number; // The piece's own tempo, which follows the conductor then drifts home.
+    layer: number; // 0 the base alone .. 4 everything.
+    section: string; // A or B.
   };
   gita: {
     mode: Mode;
@@ -99,6 +102,120 @@ export interface Tick {
     message: string;
     moves: Record<string, string[]>;
   };
+  drones: Drones;
+  scene: Scene;
+  recording: {
+    on: boolean;
+    file: string | null;
+    events: number;
+    dropped: number;
+    since: number | null; // On the same clock as t.
+  } | null;
+  replay: ReplayStatus | null;
+}
+
+export interface ReplayStatus {
+  file: string;
+  name: string;
+  loading: boolean; // Still reading; playback has already started.
+  error: string | null;
+  playing: boolean;
+  speed: number;
+  position: number; // Seconds into the recording.
+  duration: number; // As far as has been read.
+  frames: number;
+  calibrated: boolean;
+}
+
+export interface SavedSession {
+  file: string;
+  name: string; // Given by the user; empty for none.
+  bytes: number;
+  modified: number; // Unix seconds.
+}
+
+export interface SceneTrack {
+  name: string;
+  pos: Vec3;
+  yaw: number; // Turn since the capture, radians, as the Stage rotates.
+  tracked: boolean;
+  lostFor: number | null;
+  markers: number;
+  of: number;
+}
+
+export interface Scene {
+  captured: boolean;
+  message: string;
+  wandLength: number | null;
+  drones: SceneTrack[];
+  gita: SceneTrack | null;
+  gitaFront: number | null; // Where Gita's front is, relative to its markers' turn.
+  background: number;
+}
+
+export type DroneState =
+  | "connecting"
+  | "unpaired"
+  | "error"
+  | "none_"
+  | "ready"
+  | "start"
+  | "takeoff"
+  | "flight"
+  | "landing"
+  | "flip"
+  | "reverse"
+  | "stop"
+  | "accident";
+
+export interface Drone {
+  index: number;
+  color: "Red" | "Blue" | "Orange";
+  kind: "sim" | "usb";
+  ok: boolean;
+  detail: string;
+  state: DroneState;
+  battery: number | null;
+  height: number | null;
+  port: string | null;
+  replying?: boolean; // Real drones only: false once it stops answering.
+  sticks: { roll: number; pitch: number; yaw: number; throttle: number };
+  twirling: boolean;
+  bound: boolean; // Matched to a cluster of mocap markers (always, when simulated).
+  tracked?: boolean;
+  formation: {
+    phase: "waiting" | "queued" | "identifying" | "flying";
+    status: string;
+    heading: number | null;
+    target: Vec3 | null;
+  } | null;
+  x?: number;
+  y?: number;
+  z?: number;
+  heading?: number;
+}
+
+export interface Drones {
+  kind: "sim" | "usb";
+  mode: Mode;
+  style: "dance" | "follow" | "formation";
+  pattern: "hover" | "carousel" | "weave" | "helix";
+  dance: "carousel" | "weave" | "helix";
+  autoFly: boolean;
+  crew: number;
+  choreography: "height" | "dances"; // Hold spots with height from the wand, or dance.
+  heightRange: [number, number]; // The band the wand's range maps onto, metres.
+  heightLimits: [number, number];
+  rideHeight: number; // The height being flown to now.
+  wandLevel: number | null; // The wand's place in its recent range, 0 bottom .. 1 top.
+  power: number;
+  maxPower: number;
+  stopped: boolean;
+  message: string;
+  linkError: string | null;
+  count: number;
+  drones: Drone[];
 }
 
 export interface ReachyPose {
@@ -113,13 +230,15 @@ export interface ReachyPose {
 
 export interface Note {
   s: string;
-  sec: "reachy" | "gita";
+  sec: "drones" | "gita";
   v: string;
   at: number;
   g: number;
   r: number;
   p: number;
   l: number;
+  a?: number; // Seconds to swell in over.
+  w?: number; // Reverb send, 0..1.
 }
 
 export interface BeatEvent {
@@ -130,7 +249,7 @@ export interface BeatEvent {
 
 export interface Sample {
   id: string;
-  section: "reachy" | "gita";
+  section: "drones" | "gita";
   name: string;
   duration: number;
   role: "hit" | "tone" | "texture";
@@ -160,6 +279,9 @@ export interface Config {
     gita_max_speed: number;
     gita_wand_style: string;
     gita_spin_rotations: number;
+    drone_count: number;
+    drone_power: number;
+    drone_wand_style: string;
     meter: number;
     scale: string;
     root: string;
@@ -172,6 +294,7 @@ export interface Config {
   scales: string[];
   roots: string[];
   datasets: string[];
+  maxDrones: number;
 }
 
 export interface Interface {

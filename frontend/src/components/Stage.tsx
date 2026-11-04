@@ -2,6 +2,12 @@ import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { live, useLive } from "../live";
+import droneScan from "../splats/drone.json?url";
+import gitaScan from "../splats/gita.json?url";
+import { loadSplat, Splat } from "../splat";
+import type { Tick } from "../types";
+import { DRONE_COLORS } from "./DronePanel";
+import { ReplayBar } from "./Replay";
 import { Panel } from "./ui";
 
 const TRAIL_POINTS = 140;
@@ -9,6 +15,12 @@ const MAX_MARKERS = 64;
 const REACHY = 0x3a8fd9;
 const GITA = 0xc9772a;
 const WAND = 0xf0efec;
+const UNMATCHED = 0x898781;
+// The drone scan is about a metre across; a CoDrone EDU is about 18 cm, and
+// true size keeps the spacing on screen honest.
+const DRONE_SCALE = 0.18;
+const DRONE_POOL = 6; // Three drones, plus up to three not yet matched to one.
+const FLYING = new Set(["takeoff", "flight", "flip", "reverse"]);
 
 // A viewer behind the conductor sees the stage as the conductor does, so the
 // section on the conductor's left is on the left of the screen.
@@ -66,7 +78,10 @@ function buildScene() {
   );
   scene.add(reachy);
 
+  // Gita: a stand-in until its scan has loaded, then the scan itself.
   const gita = new THREE.Group();
+  const gitaFallback = new THREE.Group();
+  gita.add(gitaFallback);
   const body = new THREE.Mesh(
     new THREE.CylinderGeometry(0.22, 0.22, 0.36, 24),
     new THREE.MeshBasicMaterial({ color: GITA }),
@@ -80,8 +95,27 @@ function buildScene() {
   );
   nose.rotation.x = Math.PI / 2;
   nose.position.set(0, 0.2, 0.3);
-  gita.add(body, nose);
+  gitaFallback.add(body, nose);
   scene.add(gita);
+
+  // Drones: a disc until the scan has loaded, then the scan, always over a
+  // thin ring in the LED colour each real drone and its controller are lit
+  // with, so Red, Blue and Orange can be told apart at a glance.
+  const drones = Array.from({ length: DRONE_POOL }, () => {
+    const group = new THREE.Group();
+    const fallback = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.09, 0.09, 0.03, 20),
+      new THREE.MeshBasicMaterial({ color: UNMATCHED }),
+    );
+    const ringMaterial = new THREE.MeshBasicMaterial({ color: UNMATCHED, side: THREE.DoubleSide, transparent: true, opacity: 0.9 });
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.11, 0.135, 32), ringMaterial);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = -0.03;
+    group.add(fallback, ring);
+    group.visible = false;
+    scene.add(group);
+    return { group, fallback, ring, ringMaterial, splat: null as Splat | null, spin: 0 };
+  });
 
   const conductor = new THREE.Mesh(
     new THREE.RingGeometry(0.2, 0.24, 32),
@@ -102,8 +136,130 @@ function buildScene() {
     cloud,
     reachy,
     gita,
+    gitaFallback,
+    gitaSplat: null as Splat | null,
+    gitaWheel: 0,
+    drones,
     conductor,
   };
+}
+
+type Parts = ReturnType<typeof buildScene>;
+
+interface Body {
+  pos: [number, number, number];
+  heading: number;
+  color: number;
+  flying: boolean;
+  lost: boolean; // Its markers are out of sight: drawn faint at its last place.
+}
+
+// How faint a robot is drawn while its markers are out of sight.
+const LOST_OPACITY = 0.3;
+const SEEN = new THREE.Color(1, 1, 1);
+
+// Every drone to draw: those the dashboard knows (simulated, or real and
+// matched to their markers), then any marker clusters on the floor not yet
+// matched to a drone, in grey, so the layout shows before takeoff.
+function droneBodies(state: Tick): Body[] {
+  const bodies: Body[] = [];
+  for (const drone of state.drones.drones) {
+    if (drone.x === undefined || drone.y === undefined || drone.z === undefined) continue;
+    const heading =
+      drone.kind === "sim"
+        ? drone.heading ?? 0
+        : drone.formation?.heading != null
+          ? (drone.formation.heading * Math.PI) / 180
+          : 0;
+    bodies.push({
+      pos: [drone.x, drone.y, drone.z],
+      heading,
+      color: new THREE.Color(DRONE_COLORS[drone.color]).getHex(),
+      flying: FLYING.has(drone.state),
+      lost: drone.kind === "usb" && drone.tracked === false,
+    });
+  }
+  if (state.drones.kind === "sim" && state.scene.captured) {
+    // Rehearsing in the real room: the simulated drones fly from the real
+    // drones' spots, and the real ones stay on stage, faint, where they sit.
+    for (const track of state.scene.drones) {
+      bodies.push({ pos: track.pos, heading: track.yaw, color: UNMATCHED, flying: false, lost: true });
+    }
+  } else if (state.drones.kind === "usb") {
+    for (const track of state.scene.drones) {
+      const claimed = bodies.some((b) => Math.hypot(b.pos[0] - track.pos[0], b.pos[1] - track.pos[1], b.pos[2] - track.pos[2]) < 0.08);
+      if (!claimed)
+        bodies.push({
+          pos: track.pos,
+          heading: track.yaw,
+          color: UNMATCHED,
+          flying: false,
+          lost: !track.tracked,
+        });
+    }
+  }
+  return bodies.slice(0, DRONE_POOL);
+}
+
+function placeRobots(parts: Parts, state: Tick, dt: number) {
+  const { gita } = state;
+  const simulated = gita.link.kind === "sim";
+  // The real Gita stands where its markers are, turned as they have turned,
+  // and stays on stage, faint, while they are out of sight.
+  const real = simulated ? null : state.scene.gita;
+  parts.gita.visible = simulated || Boolean(real);
+  if (simulated) {
+    parts.gita.position.set(gita.link.x ?? 0, 0, gita.link.z ?? 0);
+    parts.gita.rotation.y = gita.link.heading ?? 0;
+  } else if (real) {
+    parts.gita.position.set(real.pos[0], 0, real.pos[2]);
+    parts.gita.rotation.y = real.yaw + (state.scene.gitaFront ?? 0);
+  }
+  parts.gitaSplat?.setTint(SEEN, real && !real.tracked ? LOST_OPACITY : 1);
+  if (parts.gitaSplat) {
+    // Wheels roll with its speed (radius about 0.2 m).
+    parts.gitaWheel += (gita.linear * dt) / 0.2;
+    for (let k = 1; k <= parts.gitaSplat.partCount; k++) parts.gitaSplat.setPart(k, parts.gitaWheel);
+  }
+
+  const bodies = droneBodies(state);
+  parts.drones.forEach((slot, i) => {
+    const body = bodies[i];
+    slot.group.visible = Boolean(body);
+    if (!body) return;
+    slot.group.position.set(body.pos[0], body.pos[1] + 0.03, body.pos[2]);
+    slot.group.rotation.y = body.heading;
+    slot.ringMaterial.color.setHex(body.color);
+    slot.ringMaterial.opacity = body.lost ? LOST_OPACITY : 0.9;
+    slot.splat?.setTint(SEEN, body.lost ? LOST_OPACITY : 1);
+    if (slot.splat) {
+      // Propellers spin when flying, alternate pairs the opposite way.
+      slot.spin += (body.flying ? 45 : 0) * dt;
+      for (let k = 1; k <= slot.splat.partCount; k++) slot.splat.setPart(k, (k % 2 ? 1 : -1) * slot.spin);
+    }
+  });
+}
+
+// Aim the camera at the real robots: from behind the conductor (past the wand
+// toward the robots) when the wand is in view, else from above one side.
+function frameRobots(state: Tick, camera: THREE.PerspectiveCamera, target: THREE.Vector3): boolean {
+  const points: THREE.Vector3[] = [];
+  for (const d of state.scene.drones) points.push(new THREE.Vector3(...d.pos));
+  if (state.scene.gita) points.push(new THREE.Vector3(...state.scene.gita.pos));
+  if (!points.length) return false;
+  const box = new THREE.Box3().setFromPoints(points);
+  const centre = box.getCenter(new THREE.Vector3());
+  centre.y = 0.4;
+  const span = Math.max(1.5, box.getSize(new THREE.Vector3()).length());
+  const away = new THREE.Vector3(0, 0, -1);
+  if (state.wand.tracked) {
+    const tip = new THREE.Vector3(...state.wand.tip);
+    const toward = centre.clone().sub(tip).setY(0);
+    if (toward.lengthSq() > 0.04) away.copy(toward.normalize().negate());
+  }
+  target.copy(centre);
+  camera.position.copy(centre).addScaledVector(away, span * 1.1).setY(0.4 + span * 0.75);
+  return true;
 }
 
 function Stage3D() {
@@ -113,6 +269,27 @@ function Stage3D() {
   useEffect(() => {
     const element = host.current!;
     const parts = buildScene();
+    let disposed = false;
+    // The scans are large (about 1.5 MB together), so the stand-ins show
+    // until they arrive. Each drone gets its own copy, sorted for its own view.
+    loadSplat(droneScan).then((data) => {
+      if (disposed) return;
+      for (const slot of parts.drones) {
+        const splat = new Splat(data);
+        splat.mesh.scale.setScalar(DRONE_SCALE);
+        slot.group.add(splat.mesh);
+        slot.splat = splat;
+        slot.fallback.visible = false;
+      }
+    });
+    loadSplat(gitaScan).then((data) => {
+      if (disposed) return;
+      const splat = new Splat(data);
+      splat.mesh.position.y = -data.lo[1]; // Wheels on the floor.
+      parts.gita.add(splat.mesh);
+      parts.gitaSplat = splat;
+      parts.gitaFallback.visible = false;
+    });
     const renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     element.prepend(renderer.domElement);
@@ -149,14 +326,29 @@ function Stage3D() {
     let trailCount = 0;
     let lastTip = "";
     let frame = 0;
+    let lastFrame = performance.now();
+    let framedFor = "";
+    const reframe = () => {
+      const state = live.state;
+      if (state && frameRobots(state, camera, controls.target)) controls.update();
+    };
+    window.addEventListener("stage:frame", reframe);
+
     const animate = () => {
       frame = requestAnimationFrame(animate);
       controls.update();
+      // Frame the real robots once each time a scene is found.
+      const scene = live.state?.scene;
+      const key = scene?.captured ? `${scene.drones.length}:${scene.gita ? 1 : 0}:${scene.message}` : "";
+      if (key && key !== framedFor) {
+        framedFor = key;
+        reframe();
+      }
       const state = live.state;
       const config = live.config;
 
       if (state) {
-        const { wand, mocap, gita } = state;
+        const { wand, mocap } = state;
         parts.wandLine.visible = parts.tip.visible = parts.butt.visible = wand.tracked;
         if (wand.tracked) {
           parts.tip.position.set(...wand.tip);
@@ -195,12 +387,9 @@ function Stage3D() {
         positions.needsUpdate = true;
         cloud.setDrawRange(0, Math.min(mocap.markers.length, MAX_MARKERS));
 
-        const simulated = gita.link.kind === "sim";
-        parts.gita.visible = simulated;
-        if (simulated) {
-          parts.gita.position.set(gita.link.x ?? 0, 0, gita.link.z ?? 0);
-          parts.gita.rotation.y = gita.link.heading ?? 0;
-        }
+        const nowMs = performance.now();
+        placeRobots(parts, state, Math.min(0.1, (nowMs - lastFrame) / 1000));
+        lastFrame = nowMs;
       }
 
       if (config) {
@@ -220,6 +409,8 @@ function Stage3D() {
     animate();
 
     return () => {
+      window.removeEventListener("stage:frame", reframe);
+      disposed = true;
       cancelAnimationFrame(frame);
       observer.disconnect();
       controls.dispose();
@@ -250,7 +441,9 @@ export function Stage() {
   const mocap = state?.mocap;
   const wand = state?.wand;
   const stats = mocap
-    ? `${mocap.source === "sim" ? "Simulated" : mocap.server?.name ?? "Motive"} · ${Math.round(
+    ? `${
+        mocap.source === "sim" ? "Simulated" : mocap.source === "replay" ? "Replay" : mocap.server?.name ?? "Motive"
+      } · ${Math.round(
         mocap.fps,
       )} fps · ${mocap.markers.length} markers`
     : "";
@@ -270,9 +463,35 @@ export function Stage() {
     }
   }
 
+  const realGita = state && state.gita.link.kind !== "sim" ? state.scene.gita : null;
+  const aside = (
+    <>
+      {state?.scene.captured && (
+        <button className="button quiet" onClick={() => window.dispatchEvent(new Event("stage:frame"))}>
+          Frame robots
+        </button>
+      )}
+      {realGita && (
+        <button
+          className="button quiet"
+          title={
+            state?.scene.gitaFront == null
+              ? "Gita's markers show how far it turns, not which way is its front. Driving it forward teaches the model; until then, turn it to match."
+              : "Learnt from Gita driving; turn it if it still looks wrong."
+          }
+          onClick={() => live.send({ type: "scene.turnGita", degrees: 90 })}
+        >
+          Turn Gita's model
+        </button>
+      )}
+      <span>{stats}</span>
+    </>
+  );
+
   return (
-    <Panel title="Stage" className="stage-area" aside={stats}>
+    <Panel title="Stage" className="stage-area" aside={aside}>
       <Stage3D />
+      <ReplayBar />
       {empty && (
         <div className="stage-empty">
           <div>{empty}</div>

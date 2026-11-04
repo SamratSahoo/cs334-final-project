@@ -25,14 +25,19 @@ from fastapi.staticfiles import StaticFiles
 
 from . import netinfo
 from .conductor.sounds import AUDIO_SUFFIXES, SECTIONS, SoundBank
-from .config import DEFAULT_PORT, FRONTEND_DIST, SOUNDS_DIR, Settings, load_settings
+from .config import DEFAULT_PORT, FRONTEND_DIST, LOG_DIR, SOUNDS_DIR, Settings, load_settings
+from .recorder import Recorder
 from .engine import TICK_SECONDS, Engine, monotonic
 from .mocap.natnet import probe_server
+from .mocap.replay import ReplaySource, delete, list_sessions, load_names, rename
 from .robots import dds as dds_scan
 
 log = logging.getLogger(__name__)
 
 SEND_EVERY_TICKS = 2  # 50 Hz.
+RECORD_EVERY_TICKS = 4  # 25 Hz.
+REPLAY_SIM_ONLY = "A replay runs every robot in simulation. Stop the replay to use the real robots."
+
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
 
@@ -98,7 +103,10 @@ class Hub:
             client.post(message)
 
     def broadcast_config(self) -> None:
-        self.broadcast({"type": "config", **self.engine.config()})
+        config = self.engine.config()
+        self.broadcast({"type": "config", **config})
+        if self.engine.recorder is not None:
+            self.engine.recorder.config(monotonic(), config["settings"])
 
     async def run(self) -> None:
         engine = self.engine
@@ -108,13 +116,29 @@ class Hub:
             try:
                 engine.tick(now)
                 self._ticks += 1
+                recorder = engine.recorder
+                while engine.notices:
+                    text = engine.notices.pop(0)
+                    self.broadcast({"type": "notice", "text": text})
+                    if recorder is not None:
+                        recorder.notice(now, text)
+                state = None
                 if self._ticks % SEND_EVERY_TICKS == 0 and self.clients:
                     state = engine.snapshot(now)
                     notes, beats = engine.take_events()
                     for client in self.clients:
                         client.offer(state, notes, beats)
+                    if recorder is not None:
+                        recorder.notes(now, notes)
                 elif not self.clients:
-                    engine.take_events()
+                    notes, _ = engine.take_events()
+                    if recorder is not None:
+                        recorder.notes(now, notes)
+                # The whole state, 25 times a second, for the flight recorder.
+                # A replay is not a new performance, so it is not recorded again.
+                if (recorder is not None and recorder.on and not engine.replaying
+                        and self._ticks % RECORD_EVERY_TICKS == 0):
+                    recorder.state(now, state if state is not None else engine.snapshot(now))
             except Exception:
                 # One bad frame must not take down the loop that keeps the
                 # failsafes running.
@@ -148,6 +172,8 @@ class Hub:
     def handle(self, message: dict) -> None:
         kind = message.get("type")
         engine = self.engine
+        if engine.recorder is not None and kind not in ("gita.teleop", "drones.teleop", "sim.pointer"):
+            engine.recorder.command(monotonic(), message)  # Teleop streams are in the states.
         gita = engine.gita
         reachy = engine.reachy
 
@@ -167,6 +193,10 @@ class Hub:
             else:
                 ip = str(message.get("ip") or engine.settings.motive_ip)
                 asyncio.create_task(self.in_worker("probe", _probe, ip))
+        elif kind in ("recording.start", "recording.stop"):
+            self._record(kind == "recording.start")
+        elif isinstance(kind, str) and kind.startswith("replay."):
+            self._handle_replay(kind, message)
         elif kind == "mocap.upAxis":
             engine.set_up_axis(str(message["axis"]))
             self.broadcast_config()
@@ -182,6 +212,20 @@ class Hub:
             asyncio.create_task(self._join_wifi(device, ssid, password))
         elif kind == "wand.calibrate":
             self.broadcast({"type": "notice", "text": "Calibrated" if engine.calibrate() else "No wand in view to calibrate from"})
+            self.broadcast_config()
+        elif kind == "all.mode":
+            if not engine.set_all_modes(str(message["mode"])):
+                self.broadcast({"type": "notice", "text": "Clear the stop before choosing a mode"})
+        elif kind == "all.link":
+            if message["real"] and engine.replaying:
+                self.broadcast({"type": "notice", "text": REPLAY_SIM_ONLY})
+            else:
+                engine.set_all_links(bool(message["real"]))
+        elif kind == "scene.turnGita":
+            engine.scene.turn_gita_front(math.radians(number(message.get("degrees", 90))))
+        elif kind == "scene.capture":
+            summary = engine.capture_scene()
+            self.broadcast({"type": "notice", "text": summary["message"]})
             self.broadcast_config()
         elif kind == "wand.swap":
             engine.tracker.swap_ends()
@@ -220,7 +264,10 @@ class Hub:
             gita.set_max_speed(number(message["speed"]))
             engine.save()
         elif kind == "gita.link":
-            gita.connect(str(message["kind"]))
+            if message["kind"] != "sim" and engine.replaying:
+                self.broadcast({"type": "notice", "text": REPLAY_SIM_ONLY})
+            else:
+                gita.connect(str(message["kind"]))
         elif kind == "gita.set":
             engine.set_gita(message)
             self.broadcast_config()
@@ -228,6 +275,8 @@ class Hub:
             settings = engine.settings
             domains = [int(d) for d in message.get("domains", [settings.gita_domain])]
             asyncio.create_task(self.in_worker("scan", _scan, domains, settings))
+        elif isinstance(kind, str) and kind.startswith("drones."):
+            self._handle_drones(kind, message)
         elif kind == "reachy.mode":
             reachy.set_mode(str(message["mode"]))
         elif kind == "reachy.pose":
@@ -247,6 +296,119 @@ class Hub:
             reachy.load_moves(str(message["dataset"]))
         elif kind == "reachy.play":
             reachy.play_move(str(message["dataset"]), str(message["move"]))
+        else:
+            log.warning("Ignoring unknown message %r", kind)
+
+
+    def _record(self, on: bool) -> None:
+        engine = self.engine
+        recorder = engine.recorder
+        if recorder is None:
+            raise ValueError("recording is not available here")
+        if on:
+            if engine.replaying:
+                self.broadcast({"type": "notice", "text": "End the replay first; a replay is not recorded again."})
+                return
+            recorder.start()
+            recorder.config(monotonic(), engine.config()["settings"])
+            self.broadcast({"type": "notice", "text": f"Recording to {recorder.path.name}"})
+        elif recorder.on:
+            name = recorder.path.name if recorder.path else ""
+            asyncio.create_task(self._finish_recording(name))
+
+    async def _finish_recording(self, name: str) -> None:
+        """Stopping waits for the file to be written out, off the loop."""
+        recorder = self.engine.recorder
+        await asyncio.get_running_loop().run_in_executor(None, recorder.stop)
+        self.broadcast({"type": "notice", "text": f"Saved {name}. It is in Replays."})
+        self._handle_replay("replay.list", {})
+
+    def _handle_replay(self, kind: str, message: dict) -> None:
+        engine = self.engine
+        if kind in ("replay.list", "replay.rename", "replay.delete"):
+            if kind == "replay.delete":
+                file = str(message["file"])
+                recorder = engine.recorder
+                if recorder is not None and recorder.on and recorder.path and recorder.path.name == file:
+                    raise ValueError("that session is being recorded; stop recording first")
+                if isinstance(engine.source, ReplaySource) and engine.source.path.name == file:
+                    engine.end_replay()
+                    self.broadcast_config()
+                delete(engine.log_dir, file)
+                self.broadcast({"type": "notice", "text": f"Deleted {file}"})
+            if kind == "replay.rename":
+                rename(engine.log_dir, str(message["file"]), str(message.get("name", "")))
+                if isinstance(engine.source, ReplaySource) and engine.source.path.name == message["file"]:
+                    engine.source.name = load_names(engine.log_dir).get(engine.source.path.name, "")
+            recorder = engine.recorder
+            current = recorder.path.name if recorder is not None and recorder.on and recorder.path else None
+            sessions = [s for s in list_sessions(engine.log_dir) if s["file"] != current]
+            self.broadcast({"type": "replays", "sessions": sessions})
+            return
+        if kind == "replay.open":
+            engine.start_replay(str(message["file"]))
+            self.broadcast({"type": "notice", "text": "Replaying. Every robot is in simulation until you stop the replay."})
+            return
+        if kind == "replay.stop":
+            engine.end_replay()
+            self.broadcast_config()
+            return
+        source = engine.source
+        if not isinstance(source, ReplaySource):
+            raise ValueError("nothing is being replayed")
+        if kind == "replay.play":
+            source.set_playing(bool(message.get("playing", True)))
+        elif kind == "replay.seek":
+            source.seek(number(message["position"]))
+        elif kind == "replay.speed":
+            source.set_speed(number(message["speed"]))
+        else:
+            raise ValueError(f"unknown command {kind!r}")
+
+    def _handle_drones(self, kind: str, message: dict) -> None:
+        engine = self.engine
+        drones = engine.drones
+        index = message.get("index")
+        index = None if index is None else int(index)
+        if kind == "drones.link":
+            if message["kind"] != "sim" and self.engine.replaying:
+                self.broadcast({"type": "notice", "text": REPLAY_SIM_ONLY})
+            else:
+                drones.connect(str(message["kind"]))
+        elif kind == "drones.count":
+            drones.set_count(int(message["count"]))
+            engine.save()
+            self.broadcast_config()
+        elif kind == "drones.mode":
+            drones.set_mode(str(message["mode"]))
+        elif kind == "drones.style":
+            drones.set_style(str(message["style"]))
+            engine.save()
+        elif kind == "drones.heightRange":
+            drones.set_height_range(number(message["low"]), number(message["high"]))
+            engine.save()
+            self.broadcast_config()
+        elif kind == "drones.choreography":
+            drones.set_choreography(str(message["name"]))
+            engine.save()
+        elif kind == "drones.autoFly":
+            drones.set_auto_fly(bool(message["on"]))
+            engine.save()
+        elif kind == "drones.power":
+            drones.set_power(number(message["power"]))
+            engine.save()
+        elif kind == "drones.teleop":
+            for axis in ("roll", "pitch", "yaw", "throttle"):
+                number(message.get(axis, 0.0))  # Rejects NaN and junk up front.
+            engine.drone_teleop(message, monotonic())
+        elif kind == "drones.takeoff":
+            drones.takeoff(index)
+        elif kind == "drones.land":
+            drones.land(index)
+        elif kind == "drones.kill":
+            drones.kill()
+        elif kind == "drones.identify":
+            drones.identify(int(message["index"]))
         else:
             log.warning("Ignoring unknown message %r", kind)
 
@@ -294,6 +456,9 @@ def create_app(
 ) -> FastAPI:
     bank = SoundBank(sounds_dir)
     engine = Engine(settings or load_settings(), bank, persist=persist)
+    if persist:
+        # Ready to record; the Record button starts it. Tests (persist=False) have none.
+        engine.recorder = Recorder(LOG_DIR)
     hub = Hub(engine)
 
     @asynccontextmanager
@@ -307,6 +472,8 @@ def create_app(
             with contextlib.suppress(asyncio.CancelledError):
                 await task
             engine.stop()
+            if engine.recorder is not None:
+                engine.recorder.stop()
 
     app = FastAPI(title="Robot Orchestra", lifespan=lifespan)
     app.state.engine = engine

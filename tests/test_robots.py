@@ -44,29 +44,46 @@ def test_dance_is_still_until_the_music_plays():
     assert wand_drive(tracked(), Music(playing=False), "dance", LIMITS, 1.0) == (0.0, 0.0)
 
 
+def beating(t: float, bpm: float = 120.0, **fields) -> Music:
+    """The music as conduct() leaves it: last_beat and the count move every beat."""
+    period = 60.0 / bpm
+    count = int(t / period)
+    fields.setdefault("dynamics", 1.0)
+    return Music(playing=True, bpm=bpm, last_beat=count * period, beats_heard=count, **fields)
+
+
 def test_dance_sways_in_time_and_returns_to_centre():
-    music = Music(playing=True, bpm=120.0, dynamics=1.0, balance=1.0, last_beat=0.0)
     total_turn = total_drive = 0.0
     peak = 0.0
-    steps = 400
-    bar = 4 * 60.0 / music.bpm
+    steps = 800
+    span = 8 * 60.0 / 120.0  # Two bars, so the slower forward-back sway completes.
     for i in range(steps):
+        t = i * span / steps
         # Below the spin threshold, so the sway still averages to zero.
-        linear, angular = wand_drive(tracked(intensity=0.8), music, "dance", LIMITS, i * bar / steps)
-        total_turn += angular * bar / steps
-        total_drive += linear * bar / steps
+        linear, angular = wand_drive(tracked(intensity=0.8), beating(t, balance=1.0), "dance", LIMITS, t)
+        total_turn += angular * span / steps
+        total_drive += linear * span / steps
         peak = max(peak, abs(angular))
     assert peak > 0.8
     assert total_turn == pytest.approx(0.0, abs=0.02)
     assert total_drive == pytest.approx(0.0, abs=0.02)
 
 
-def test_dance_amplitude_grows_with_intensity():
-    music = Music(playing=True, bpm=120.0, dynamics=1.0, balance=1.0, last_beat=0.0)
+def test_dancing_gita_stays_where_it_started_over_a_whole_piece():
+    gita = make_gita()
+    gita.set_mode("wand")
+    dt = 0.01
+    for i in range(int(60.0 / dt)):
+        t = i * dt
+        gita.update(dt, t, tracked(intensity=0.6), beating(t, balance=1.0))
+    link = gita.link
+    assert math.hypot(link.x + 0.8, link.z - 2.0) < 0.3
 
+
+def test_dance_amplitude_grows_with_intensity():
     def peak(intensity):
         return max(
-            abs(wand_drive(tracked(intensity=intensity), music, "dance", LIMITS, i * 0.005)[1])
+            abs(wand_drive(tracked(intensity=intensity), beating(i * 0.005, balance=1.0), "dance", LIMITS, i * 0.005)[1])
             for i in range(200)
         )
 
@@ -74,10 +91,9 @@ def test_dance_amplitude_grows_with_intensity():
 
 
 def test_dance_tips_into_a_spin_at_the_top_of_the_dial():
-    music = Music(playing=True, bpm=120.0, dynamics=1.0, balance=0.0, last_beat=0.0)
-    bar = 4 * 60.0 / music.bpm
+    bar = 4 * 60.0 / 120.0
     net = sum(
-        wand_drive(tracked(intensity=1.0), music, "dance", LIMITS, i * bar / 400)[1] * bar / 400
+        wand_drive(tracked(intensity=1.0), beating(i * bar / 400, balance=0.0), "dance", LIMITS, i * bar / 400)[1] * bar / 400
         for i in range(400)
     )
     assert abs(net) > 0.3  # a net rotation, not a zero-mean sway
@@ -85,8 +101,10 @@ def test_dance_tips_into_a_spin_at_the_top_of_the_dial():
 
 def test_gita_leads_harder_when_its_section_is_featured():
     def peak(balance):
-        music = Music(playing=True, bpm=120.0, dynamics=1.0, balance=balance, last_beat=0.0)
-        return max(abs(wand_drive(tracked(), music, "dance", LIMITS, i * 0.01)[1]) for i in range(200))
+        return max(
+            abs(wand_drive(tracked(), beating(i * 0.01, balance=balance), "dance", LIMITS, i * 0.01)[1])
+            for i in range(200)
+        )
 
     assert peak(1.0) > 2 * peak(-1.0)
 
@@ -442,7 +460,7 @@ def test_beats_nod_and_notes_flick_then_both_settle():
     expression = Expression()
     music = Music(dynamics=1.0)
     expression.on_beat(Beat(0.0, 0.1, 1), music)
-    note = Note("x", "reachy", "rhythm", 0.0, 0.5, 1.0, 0.0, 0.0)
+    note = Note("x", "drones", "rhythm", 0.0, 0.5, 1.0, 0.0, 0.0)
     expression.hear_notes([note])
     expression.advance(0.0, 0.01)
     assert expression.nod > 0.5

@@ -35,7 +35,7 @@ def conduct_for(engine: Engine, seconds: float, start: float = 100.0, bpm: float
 
 def test_placeholder_sounds_cover_every_role(engine):
     roles = {(s.section, s.role) for s in engine.bank.samples}
-    assert {(section, role) for section in ("reachy", "gita") for role in ("hit", "tone", "texture")} <= roles
+    assert {(section, role) for section in ("drones", "gita") for role in ("hit", "tone", "texture")} <= roles
 
 
 def test_conducting_starts_the_music_and_produces_notes(engine):
@@ -45,7 +45,7 @@ def test_conducting_starts_the_music_and_produces_notes(engine):
     notes, beats = engine.take_events()
     assert len(notes) > 40
     assert len(beats) > 8
-    assert {note["sec"] for note in notes} == {"reachy", "gita"}
+    assert {note["sec"] for note in notes} == {"drones", "gita"}
 
 
 def test_silent_stream_stops_the_music_and_any_wand_driven_robot(engine):
@@ -208,3 +208,23 @@ def test_corrupt_settings_fall_back_to_defaults(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text("{ not json")
     assert load_settings(path).mocap_source == "sim"
+
+
+def test_the_wand_ends_are_put_right_from_how_it_moves(engine):
+    """Held tip-down, the higher marker (taken as the tip) is really the butt."""
+    import math
+
+    from orchestra.mocap.natnet import Marker
+
+    t = 100.0
+    for i in range(int(5 * 120)):
+        t += 1 / 120
+        swing = 0.3 * math.sin(2 * math.pi * 1.5 * t)
+        # The hand end stays nearly still, high; the tip swings, below it.
+        hand = (0.0 + 0.02 * swing, 1.40, 0.5)
+        tip = (0.0 + swing, 1.33, 0.5)
+        engine.frames.append(MocapFrame(i + 1, [Marker(1, *hand), Marker(2, *tip)], received_at=t))
+        engine.tick(t)
+    assert engine.tracker.last is not None
+    assert engine.tracker.last.tip[1] < engine.tracker.last.butt[1]  # The low, swinging end is the tip.
+    assert any("Swapped" in n for n in engine.notices)

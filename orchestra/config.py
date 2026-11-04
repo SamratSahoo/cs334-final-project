@@ -15,6 +15,7 @@ STATE_DIR = ROOT / ".orchestra"
 SETTINGS_PATH = STATE_DIR / "settings.json"
 FRONTEND_DIST = ROOT / "frontend" / "dist"
 DAEMON_LOG = STATE_DIR / "reachy-daemon.log"
+LOG_DIR = STATE_DIR / "logs"  # Flight recordings, one per session.
 
 DEFAULT_PORT = 8840
 
@@ -67,8 +68,19 @@ class Settings:
     gita_wand_style: str = "dance"
     gita_spin_rotations: int = 5  # Spins when a flourish gesture fires.
 
+    # CoDrone EDU fleet. The count is for the simulator; real drones are counted
+    # from the controllers plugged in.
+    drone_count: int = 3
+    drone_power: float = 0.3  # Share of full stick; hard ceiling in robots/drones.py.
+    drone_wand_style: str = "formation"  # Perform: mocap-guided where it can be.
+    drone_auto_fly: bool = True  # In wand mode, conducting launches the drones.
+    drone_choreography: str = "height"  # "height": hold spots, height from the wand; "dances".
+    # The band the wand's up-and-down range maps onto, metres.
+    drone_height_min: float = 0.5
+    drone_height_max: float = 1.3
+
     meter: int = 4
-    scale: str = "minor pentatonic"
+    scale: str = "minor"  # Seven notes, so the chords are full triads (Am - F - C - G in A).
     root: str = "A"
     sensitivity: float = 1.0
     master: float = 0.9

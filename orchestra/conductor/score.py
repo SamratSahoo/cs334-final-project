@@ -7,7 +7,7 @@ in isolation. What each gesture means:
 
     beat rate              -> tempo
     size of the beat       -> loudness and busyness
-    wand left / right      -> which section leads: Reachy left, Gita right
+    wand left / right      -> which section leads: the drones left, Gita right
     wand high / low        -> register, up to an octave either way
     flowing / angular      -> long notes / short notes
     first two beats        -> the orchestra enters
@@ -44,7 +44,7 @@ class Music:
     bpm: float = 96.0
     dynamics: float = 0.0  # 0 silent .. 1 full.
     density: float = 0.0  # 0 sparse .. 1 busy.
-    balance: float = 0.0  # -1 all Reachy .. +1 all Gita.
+    balance: float = 0.0  # -1 all drones .. +1 all Gita.
     register: float = 0.0  # -1 an octave down .. +1 an octave up.
     articulation: float = 0.5  # 0 staccato .. 1 legato.
     beats_heard: int = 0
@@ -109,7 +109,15 @@ def conduct(wand: WandFeatures, previous: Music, mapping: Mapping, dt: float) ->
     return music
 
 
+# The quieter section never drops below this: the wand shifts the emphasis
+# between drones and Gita, but never silences either. (Pinned at one side, it
+# once silenced the drones for a whole performance.)
+SECTION_FLOOR = 0.4
+
+
 def section_levels(balance: float) -> tuple[float, float]:
-    """Equal-power crossfade: (reachy, gita). Loudness holds steady through the middle."""
-    angle = (balance + 1.0) * math.pi / 4.0
-    return math.cos(angle), math.sin(angle)
+    """(drones, gita) levels. An equal-power crossfade, squeezed so the
+    section the wand is away from still plays at SECTION_FLOOR."""
+    angle = (max(-1.0, min(1.0, balance)) + 1.0) * math.pi / 4.0
+    squeeze = lambda level: SECTION_FLOOR + (1.0 - SECTION_FLOOR) * level
+    return squeeze(math.cos(angle)), squeeze(math.sin(angle))

@@ -37,6 +37,51 @@ function gitaStatus(state: Tick | null): [Level, string] {
   return link.ok ? ["good", "Connected"] : ["warning", "No listener"];
 }
 
+function dronesStatus(state: Tick | null): [Level, string] {
+  if (!state) return ["idle", "–"];
+  const { drones } = state;
+  const flying = drones.drones.filter((d) =>
+    ["takeoff", "flight", "flip", "reverse"].includes(d.state),
+  ).length;
+  const label = flying ? `${flying} flying` : `${drones.drones.length} landed`;
+  if (drones.kind === "sim") return ["idle", `Simulated · ${label}`];
+  if (drones.drones.some((d) => !d.ok)) return ["warning", "Check drones"];
+  return ["good", label];
+}
+
+function elapsed(seconds: number) {
+  const s = Math.max(0, Math.floor(seconds));
+  const m = Math.floor(s / 60);
+  return `${m}:${String(s % 60).padStart(2, "0")}`;
+}
+
+// Starts and stops the flight recorder. Each recording is a session of its
+// own, listed in Replays once it is stopped.
+function RecordButton() {
+  const { state } = useLive(4);
+  const recording = state?.recording;
+  if (!recording) return null;
+  const on = recording.on;
+  return (
+    <button
+      className={`record-toggle ${on ? "on" : ""}`}
+      aria-pressed={on}
+      disabled={!on && !!state?.replay}
+      title={
+        on
+          ? `Recording mocap and the whole dashboard state to .orchestra/logs/${recording.file}`
+          : state?.replay
+            ? "End the replay to record"
+            : "Record mocap and the whole dashboard state, to replay or debug later"
+      }
+      onClick={() => live.send({ type: on ? "recording.stop" : "recording.start" })}
+    >
+      <span className={on ? "rec-dot" : "rec-dot idle"} aria-hidden="true" />
+      {on ? `Stop recording ${recording.since != null ? elapsed(live.now() - recording.since) : ""}` : "Record"}
+    </button>
+  );
+}
+
 function Pill({ name, status }: { name: string; status: [Level, string] }) {
   const [level, text] = status;
   return (
@@ -48,7 +93,17 @@ function Pill({ name, status }: { name: string; status: [Level, string] }) {
   );
 }
 
-export function Header({ page, onPage }: { page: Page; onPage: (page: Page) => void }) {
+export function Header({
+  page,
+  onPage,
+  replays,
+  onReplays,
+}: {
+  page: Page;
+  onPage: (page: Page) => void;
+  replays: boolean;
+  onReplays: (open: boolean) => void;
+}) {
   const { state } = useLive(6);
   const [soundOn, setSoundOn] = useState(false);
   const stopped = state?.estop ?? false;
@@ -87,7 +142,18 @@ export function Header({ page, onPage }: { page: Page; onPage: (page: Page) => v
         <Pill name="Mocap" status={mocapStatus(state)} />
         <Pill name="Reachy" status={reachyStatus(state)} />
         <Pill name="Gita" status={gitaStatus(state)} />
+        <Pill name="Drones" status={dronesStatus(state)} />
       </div>
+      <RecordButton />
+      <button
+        className="sound-toggle"
+        aria-pressed={replays}
+        aria-label="Replays sidebar"
+        title="Saved sessions to replay"
+        onClick={() => onReplays(!replays)}
+      >
+        {state?.replay ? "Replaying" : "Replays"}
+      </button>
       <button
         className={`sound-toggle ${soundOn ? "" : "needs-attention"}`}
         aria-pressed={soundOn}

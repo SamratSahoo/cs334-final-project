@@ -10,10 +10,10 @@ const GUTTER = 66;
 const RIGHT_PAD = 8;
 const SURFACE = "#141513";
 
-const ROWS: { section: "reachy" | "gita"; voice: string; label: string }[] = [
-  { section: "reachy", voice: "melody", label: "Melody" },
-  { section: "reachy", voice: "rhythm", label: "Rhythm" },
-  { section: "reachy", voice: "texture", label: "Texture" },
+const ROWS: { section: "drones" | "gita"; voice: string; label: string }[] = [
+  { section: "drones", voice: "melody", label: "Melody" },
+  { section: "drones", voice: "rhythm", label: "Rhythm" },
+  { section: "drones", voice: "texture", label: "Texture" },
   { section: "gita", voice: "bass", label: "Bass" },
   { section: "gita", voice: "pulse", label: "Pulse" },
   { section: "gita", voice: "texture", label: "Texture" },
@@ -90,7 +90,7 @@ export function Score() {
         context.fillStyle = SURFACE;
         context.fillRect(x - 2, rowY(index) + 3, 2, rowHeight - 6);
         context.globalAlpha = 0.35 + 0.65 * Math.min(1, note.g * 2);
-        context.fillStyle = note.sec === "reachy" ? INK.reachy : INK.gita;
+        context.fillStyle = note.sec === "drones" ? INK.drones : INK.gita;
         roundedBar(context, x, rowY(index) + 3, span, rowHeight - 6, 3);
       }
       context.restore();
@@ -141,7 +141,7 @@ export function Score() {
       className="score-area"
       aside={
         <>
-          <span className="section-mark reachy" /> Reachy (top)
+          <span className="section-mark drones" /> Drones (top)
           <span className="section-mark gita" /> Gita (bottom)
         </>
       }

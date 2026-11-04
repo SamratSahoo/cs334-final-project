@@ -289,7 +289,8 @@ function MocapForm({ config, state }: { config: Config; state: Tick }) {
   const { probe, probing } = live;
   const selected = rooms.find((item) => item.id === room);
   const multicast = state.mocap.multicast;
-  const source = state.mocap.source;
+  // During a replay, show the room's own source; choosing one ends the replay.
+  const source = state.mocap.source === "replay" ? settings.mocap_source : state.mocap.source;
   const connect = (next: "sim" | "natnet" | "relay", nextMulticast = multicast) =>
     live.send({
       type: "mocap.source",

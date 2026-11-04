@@ -35,7 +35,7 @@ export function Panel({
   children,
 }: {
   title: string;
-  section?: "reachy" | "gita";
+  section?: "reachy" | "gita" | "drones";
   aside?: ReactNode;
   className?: string;
   children: ReactNode;

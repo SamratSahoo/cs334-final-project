@@ -1,7 +1,7 @@
 [project]
 name = "robot-orchestra"
 version = "0.1.0"
-description = "Conductor dashboard for a Reachy + Gita robot orchestra driven by OptiTrack motion capture"
+description = "Conductor dashboard for a Reachy, Gita and CoDrone robot orchestra driven by OptiTrack motion capture"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.115",
@@ -11,6 +11,7 @@ dependencies = [
     "reachy-mini>=1.13",
     "cyclonedds==11.0.1",  # Pinned: orchestra/robots/dds.py uses its private topic descriptor.
     "soundfile>=0.12",
+    "codrone-edu>=2.11",  # CoDrone EDU drones, through their USB controllers.
 ]
 
 [dependency-groups]

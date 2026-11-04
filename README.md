@@ -1,9 +1,10 @@
 # Robot Orchestra
 
 A CS334 Robots and Arts project. A conductor waves a wand with two motion-capture
-markers, and two robots, a Reachy Mini and a Gita, perform music made from their
-own sounds. This dashboard runs the show: it reads the wand, composes the music,
-and controls both robots.
+markers, and up to three CoDrone EDU drones and a Gita perform music made from
+their own sounds, the drones flying in a mocap-guided formation. This dashboard
+runs the show: it reads the wand, composes the music, and controls every robot.
+(Reachy Mini still has its controls here, but is no longer part of the piece.)
 
 ## Run it
 
@@ -12,8 +13,8 @@ and controls both robots.
 ```
 
 That installs anything missing, builds the page, and opens it in your browser.
-It works with no hardware: a simulated conductor, Gita and Reachy let you rehearse
-anywhere. It needs [uv](https://docs.astral.sh/uv/) and Node.
+It works with no hardware: a simulated conductor, Gita, Reachy and drones let you
+rehearse anywhere. It needs [uv](https://docs.astral.sh/uv/) and Node.
 
 | Command | What it does |
 | --- | --- |
@@ -35,7 +36,7 @@ to change the piece.
 | --- | --- |
 | Beat rate | Tempo |
 | Size of the beat | Loudness and busyness |
-| Wand left or right | Which section leads: Reachy on the left, Gita on the right |
+| Wand left or right | Which section leads: the drones on the left, Gita on the right |
 | Wand high or low | Register, up to an octave either way |
 | Flowing or short strokes | Long or short notes |
 | First two beats | The orchestra enters |
@@ -46,8 +47,32 @@ markers leaves both where they are.
 
 ## Your sounds
 
-Drop recordings onto the **Sounds** page, or into `sounds/reachy/` and
-`sounds/gita/`. Each is sorted automatically, and you can change the choice:
+The music is made only from the drones' and Gita's own recordings. To cut new
+recordings (videos are fine) into playable pieces:
+
+```bash
+uv run python scripts/import_clips.py "~/Downloads/CS 334"
+```
+
+The folder needs `Drone Sounds/` and `Gita Sounds/` inside; anything else, such
+as Reachy's clips, is ignored. Raw, the drone clips are mostly rotor hiss and
+Gita's are dull thuds, so the script rebuilds them into an instrument kit in
+`sounds/drones/` and `sounds/gita/`: each clip is noise-gated from its own quiet
+moments, and the rotor's and motor's measured harmonics are resynthesised into
+clean, in-tune tones that keep the robot's timbre.
+
+| Section | Instruments, all made from its clips |
+| --- | --- |
+| Drones | pad (A3), lead and pluck (A4), bell (A5), hats, an air bed |
+| Gita | kick (with a pitch drop), clap, tick, bass (A2, with a sub), a motor bed |
+
+The composer arranges them in chords (Am - F - C - G in the default A minor),
+and how fast you conduct picks the feel, at the same tempos that change the
+drones' dances: under about 85 bpm it is ambient (swelling pads, long plucks,
+the beds), in the middle a groove (kick and clap, off-beat hats, arpeggios), and
+above about 125 bpm it drives (four on the floor, sixteenth hats, pumping bass).
+Notes go through a hall reverb in the browser. You can also drop plain
+recordings onto the **Sounds** page; they are sorted into:
 
 - **Hit**: short sounds, played as rhythm
 - **Tone**: pitched sounds, retuned into melody and bass
@@ -55,6 +80,12 @@ Drop recordings onto the **Sounds** page, or into `sounds/reachy/` and
 
 Until a section has recordings it uses the synthesised stand-ins in
 `sounds/_placeholder/`. They are not recordings of the robots.
+
+The composer writes in four-bar phrases: a melody that leans the way the wand
+has been moving, with each part keeping one sound for the phrase. How fast you
+beat is its own dial: slow is spacious (beds and long rotor tones), fast drives
+(busier hits, Gita's pulse on every beat). The drones lead from the left, Gita
+anchors from the right, and moving the wand across shifts the balance.
 
 ## Getting the real hardware connected
 
@@ -106,6 +137,81 @@ ROS topics** on **Setup** rediscovers the interface, and
 [`scripts/gita_probe.sh`](scripts/gita_probe.sh), run on the robodorm computer,
 captures it in full.
 
+### Drones
+
+The SRC's CoDrone EDU drones are flown through their controllers, so no Wi-Fi is
+involved: each controller plugs into the laptop with its red USB cable (use the
+USB-A to USB-C adapter on the drone cart if needed). See the
+[CoDrone onboarding notes](https://github.com/robots-and-arts/codrone-onboarding)
+for batteries and pairing.
+
+1. Put a charged battery in each drone, turn it on, and plug in its controller.
+   Up to three are used; with more plugged in, the first three ports are taken.
+2. On the **Perform** page, switch Drones to **Real drones**. Each drone and its
+   controller light up red, blue or orange to match its row on the dashboard.
+   **Beep** tells you which drone is which.
+3. Set them out in a row, at least 1 m apart, **facing away from the
+   conductor**, so the conductor's right is every drone's right.
+4. **Take off**, then choose **Teleop** or **Wand**.
+
+The **All robots** panel at the top switches Gita and the drones together:
+Simulators or Real robots, and Off, Teleop or Wand.
+
+In Wand, starting to conduct flies every landed drone (real ones a couple of
+seconds apart, so each is matched to its markers), and 8 s without conducting
+lands them. Untick **Take off when I start conducting** to fly them by hand.
+
+What the wand then does is set by **Height / Dances** on the Drones panel:
+
+- **Height** (the default): the drones hold their spots, and your wand's
+  up-and-down range sets their height. Over the last few seconds, the bottom of
+  your motion maps to **Lowest** and the top to **Highest** (sliders on the
+  Drones panel, anywhere from 0.2 m to 1.8 m), so even a small wave sweeps them
+  through the whole band; a held wand sits them mid-band. Height is steered
+  straight from the mocap in either style, with no heading test and no beat
+  needed; a drone the mocap cannot see follows the wand's rise and fall instead.
+  A wave faster than the drones can climb is followed smoothly but with a
+  smaller swing, so raise the power limit for livelier height.
+- **Dances**: the tempo picks a dance (carousel, weave or helix), flown at the
+  wand tip's height. The air above any parked drone is kept clear, and the
+  wand's ends are checked as you wave (the end in your hand moves least).
+
+| Wand style | What the drones do |
+| --- | --- |
+| Dance | The same three dances flown open-loop, without the mocap |
+| Follow | The formation follows the wand: up/down climbs, side to side slides, out/in flies forward and back |
+
+| Perform (default) | Mocap-guided formation: slow tempo circles (carousel), medium crosses over in a figure-eight (weave), fast spirals (helix) |
+
+**Perform** flies each drone to a place in a formation using the mocap, and
+keeps them apart. Before the first flight:
+
+1. With the drones on the floor, Gita in place and the wand in view (waving
+   it is best), press **Find robots** on the Drones panel. It sorts the marker
+   cloud into drones, Gita, the wand and clutter, and from then on tracks each.
+   The Stage shows them as their scans; unmatched drones are grey.
+2. Choose **Perform**, then **Take off all**. Real drones lift off one at a
+   time, and each is matched to the cluster of markers that rose.
+3. Each drone takes a short heading test, one at a time: a nudge forward,
+   sideways and up, which measures its heading and checks every stick's
+   direction (a reversed one is corrected and noted on its row).
+
+It keeps drones at least 0.55 m apart, 0.8 m from Gita unless well above it,
+and 1 m from the wand; lands a drone that loses tracking for 2.5 s, leaves the
+fenced area, comes within 0.3 m of another, or keeps missing its place (the sign
+of a wrong heading); and refuses to take off from inside those spacings. All of
+this is tested in simulation only, so far: watch the first real flight closely.
+
+A flourish twirls each flying drone in turn (in Perform, they pop up instead). Teleop has two sticks (climb/turn
+and move) or the keys <kbd>I</kbd><kbd>J</kbd><kbd>K</kbd><kbd>L</kbd> to move,
+<kbd>U</kbd><kbd>O</kbd> to turn and <kbd>R</kbd><kbd>F</kbd> to climb, which
+leave Gita's keys free. Teleop can fly all drones or just one.
+
+The stick directions follow the `codrone_edu` library (+roll right, +pitch
+forward, +yaw left, +throttle up) and have only been checked in the simulator,
+so watch the first real flight and swap a sign in `orchestra/robots/drones.py`
+if a drone goes the wrong way.
+
 ### Switching Wi-Fi from the dashboard
 
 The **Network** panel on **Setup** lists every network interface, scans for
@@ -129,6 +235,19 @@ adapter (join `SRC` on it, keep `EE-IoT` on the built-in Wi-Fi) or a USB
 Ethernet adapter wired to `SRC` (staff must register its MAC address). A second
 interface shows up in the Network panel, each joinable on its own.
 
+## Recordings
+
+Every session is recorded to `.orchestra/logs/` (the header shows **Rec**):
+every mocap frame with all its markers, the dashboard's whole state 25 times a
+second (wand, music, scene, and for each drone its state, height, sticks and
+the exact powers sent), every command, notice and note. The newest 20 sessions
+are kept. To see what happened in one:
+
+```bash
+uv run python scripts/analyze_log.py            # the newest session
+uv run python scripts/analyze_log.py <file> --csv out.csv
+```
+
 ## Safety
 
 - All drive commands pass through one gate, `orchestra/robots/safety.py`, which
@@ -136,6 +255,11 @@ interface shows up in the Network panel, each joinable on its own.
 - Teleop is a deadman hold: let go and it stops.
 - Wand control stops if the wand or the mocap stream is lost.
 - Closing the last browser tab turns all control off.
+- Drones hover when their sticks are released, a command goes stale, or the
+  wand is lost. **STOP ALL lands them** rather than cutting their motors, since
+  a drone with its motors off falls. **Kill motors** on the Drones panel cuts
+  them at once, for emergencies. Closing the last tab lands them, takeoff is
+  refused below 20% battery, and the power limit goes up to 100% (full stick), with a warning above 60%.
 - **STOP ALL is software.** It relies on this laptop, the network and the robot's
   software all working, so stay within reach of the robot's physical controls.
 
@@ -155,11 +279,15 @@ orchestra/
   robots/gita.py        Gita teleop, wand control, links
   robots/dds.py         ROS 2 without ROS. Read its header before changing it.
   robots/reachy.py      Reachy control and daemon
+  robots/drones.py      CoDrone fleet: sticks, wand moves, USB links
+  robots/formation.py   Mocap formation: patterns, heading test, keep-apart
+  mocap/scene.py        Finds the drones, Gita and wand in the marker cloud
   engine.py             The main loop
   app.py                Web server and commands
 frontend/src/           The dashboard page
 scripts/
   gita_probe.sh         Run on the robodorm computer
+  import_clips.py       Cut recordings into hits, tones and textures
   test_foxy_interop.sh  Proves the ROS 2 link against a real Foxy node
 tests/                  ./run.sh --test
 ```

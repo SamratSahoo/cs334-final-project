@@ -68,12 +68,15 @@ function useTeleop(enabled: boolean) {
   return stick;
 }
 
-function Joystick({
+// Reports [forward, left] in -1..1 while held, and springs back to centre.
+export function Joystick({
   enabled,
   stick,
+  label = "Drive stick. Hold to move, release to stop.",
 }: {
   enabled: boolean;
   stick: React.RefObject<[number, number]>;
+  label?: string;
 }) {
   const [knob, setKnob] = useState<[number, number]>([0, 0]);
 
@@ -98,7 +101,7 @@ function Joystick({
     <div
       className="joystick"
       role="slider"
-      aria-label="Drive stick. Hold to move, release to stop."
+      aria-label={label}
       aria-valuenow={0}
       aria-disabled={!enabled}
       onPointerDown={(event) => {

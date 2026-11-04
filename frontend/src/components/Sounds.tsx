@@ -10,7 +10,7 @@ const ROLES = [
   { value: "texture", label: "Texture" },
 ];
 
-function Section({ section, title, samples }: { section: "reachy" | "gita"; title: string; samples: Sample[] }) {
+function Section({ section, title, samples }: { section: "drones" | "gita"; title: string; samples: Sample[] }) {
   const [over, setOver] = useState(false);
   const [uploading, setUploading] = useState(false);
   const placeholders = samples.length > 0 && samples.every((sample) => sample.placeholder);
@@ -114,9 +114,9 @@ export function Sounds() {
   if (!config) return null;
   const { settings, sounds } = config;
   const set = (values: object) => live.send({ type: "music.set", ...values });
-  const reachy = sounds.filter((sample) => sample.section === "reachy");
+  const drones = sounds.filter((sample) => sample.section === "drones");
   const gita = sounds.filter((sample) => sample.section === "gita");
-  const missing = (["reachy", "gita"] as const).filter(
+  const missing = (["drones", "gita"] as const).filter(
     (section) => !sounds.some((sample) => sample.section === section && sample.role === "hit"),
   );
 
@@ -184,7 +184,7 @@ export function Sounds() {
             )}
           </div>
         </Panel>
-        <Section section="reachy" title="Reachy" samples={reachy} />
+        <Section section="drones" title="Drones" samples={drones} />
         <Section section="gita" title="Gita" samples={gita} />
       </div>
     </div>

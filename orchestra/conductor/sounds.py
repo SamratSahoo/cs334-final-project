@@ -1,6 +1,7 @@
 """The robots' sound bank.
 
-Drop recordings into ``sounds/reachy/`` and ``sounds/gita/``. Each file is
+Drop recordings into ``sounds/drones/`` and ``sounds/gita/`` (or cut them
+from videos with ``scripts/import_clips.py``). Each file is
 analysed once so the sequencer knows how to use it:
 
     hit      short and percussive, played as rhythm
@@ -16,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -24,11 +26,15 @@ import soundfile as sf
 
 log = logging.getLogger(__name__)
 
-SECTIONS = ("reachy", "gita")
+SECTIONS = ("drones", "gita")
 ROLES = ("hit", "tone", "texture")
+# Instruments scripts/import_clips.py makes, read from the file name. A bank
+# without them still plays, from roles alone.
+INSTRUMENTS = ("pluck", "lead", "pad", "bell", "openhat", "hat", "air", "kick", "clap", "tick", "bass", "motor")
 AUDIO_SUFFIXES = {".wav", ".flac", ".ogg", ".mp3", ".aif", ".aiff"}
 MANIFEST = "manifest.json"
 
+SQRT2 = math.sqrt(2.0)
 HIT_MAX_SECONDS = 0.45
 TEXTURE_MIN_SECONDS = 2.5
 TARGET_RMS = 0.12
@@ -44,6 +50,7 @@ class Sample:
     root_hz: float | None  # Natural pitch, or None if it has no clear pitch.
     gain: float  # Loudness normalisation.
     placeholder: bool = False
+    instrument: str | None = None
 
 
 def estimate_pitch(mono: np.ndarray, rate: int) -> float | None:
@@ -94,6 +101,21 @@ def classify(duration: float, root_hz: float | None) -> str:
     return "tone"
 
 
+def _named_instrument(stem: str) -> str | None:
+    for name in INSTRUMENTS:
+        if re.search(rf"(^|[-_ ]){name}([-_ ]|$)", stem, re.IGNORECASE):
+            return name
+    return None
+
+
+def _named_role(stem: str) -> str | None:
+    """A role written in the name, such as "-hit-", is what the cutter meant."""
+    for role in ROLES:
+        if re.search(rf"(^|[-_ ]){role}([-_ ]|$)", stem, re.IGNORECASE):
+            return role
+    return None
+
+
 def analyse(path: Path, sample_id: str, section: str, placeholder: bool) -> Sample | None:
     try:
         data, rate = sf.read(path, dtype="float32", always_2d=True)
@@ -104,7 +126,11 @@ def analyse(path: Path, sample_id: str, section: str, placeholder: bool) -> Samp
         return None
     mono = data.mean(axis=1)
     duration = len(mono) / rate
-    root_hz = estimate_pitch(mono, rate)
+    # A pitch in the name (scripts/import_clips.py writes "-tone-727Hz-")
+    # was measured from the spectrum, which hears a pitch through noise that
+    # autocorrelation cannot, so it wins.
+    named = re.search(r"(\d+(?:\.\d+)?)\s*hz", path.stem, re.IGNORECASE)
+    root_hz = float(named.group(1)) if named else estimate_pitch(mono, rate)
     # Measure loudness over the loud part, so a short hit in a long silent file
     # is not boosted until it clips.
     frame = max(1, rate // 50)
@@ -119,10 +145,11 @@ def analyse(path: Path, sample_id: str, section: str, placeholder: bool) -> Samp
         section=section,
         name=path.stem,
         duration=round(duration, 3),
-        role=classify(duration, root_hz),
+        role=_named_role(path.stem) or classify(duration, root_hz),
         root_hz=round(root_hz, 2) if root_hz else None,
         gain=round(gain, 3),
         placeholder=placeholder,
+        instrument=_named_instrument(path.stem),
     )
 
 
@@ -182,6 +209,9 @@ class SoundBank:
     def by_role(self, section: str, role: str) -> list[Sample]:
         return [s for s in self.samples if s.section == section and s.role == role]
 
+    def by_instrument(self, section: str, instrument: str) -> list[Sample]:
+        return [s for s in self.samples if s.section == section and s.instrument == instrument]
+
     def manifest(self) -> list[dict]:
         return [asdict(sample) for sample in self.samples]
 
@@ -193,10 +223,11 @@ def tuning_rate(sample: Sample, midi_note: float) -> float:
     target_hz = 440.0 * 2.0 ** ((midi_note - 69.0) / 12.0)
     rate = target_hz / sample.root_hz
     # Far-off transpositions turn a recording into a chipmunk or a rumble, so
-    # fold by octaves back into a range that still sounds like the robot.
-    while rate > 2.0:
+    # play the note in whichever octave sits nearest the recording's own pitch:
+    # never more than half an octave of retuning either way.
+    while rate > SQRT2:
         rate /= 2.0
-    while rate < 0.5:
+    while rate < 1.0 / SQRT2:
         rate *= 2.0
     return rate
 

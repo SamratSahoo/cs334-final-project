@@ -124,7 +124,8 @@ class Expression:
 
     def hear_notes(self, notes: list[Note]) -> None:
         for note in notes:
-            if note.section == "reachy" and note.voice in ("rhythm", "melody"):
+            # Reachy no longer has a section of its own; it moves to the drones'.
+            if note.section == "drones" and note.voice in ("rhythm", "melody"):
                 self._upcoming.append((note.at, note.gain))
 
     def on_beat(self, beat: Beat, music: Music) -> None:

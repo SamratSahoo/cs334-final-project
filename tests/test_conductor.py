@@ -224,12 +224,16 @@ def test_conduct_does_not_mutate_its_input():
     assert music == Music()
 
 
-def test_crossfade_keeps_loudness_constant():
+def test_balance_shifts_the_emphasis_but_never_silences_a_section():
+    """Regression: a wand pinned at one side once silenced the drones entirely."""
+    from orchestra.conductor.score import SECTION_FLOOR
+
     for balance in np.linspace(-1, 1, 21):
-        reachy, gita = section_levels(float(balance))
-        assert reachy**2 + gita**2 == pytest.approx(1.0)
-    assert section_levels(-1.0)[1] == pytest.approx(0.0, abs=1e-9)
-    assert section_levels(1.0)[0] == pytest.approx(0.0, abs=1e-9)
+        drones, gita = section_levels(float(balance))
+        assert min(drones, gita) >= SECTION_FLOOR - 1e-9
+        assert 1.0 <= drones**2 + gita**2 <= 1.6  # Loudness stays roughly steady.
+    assert section_levels(-1.0)[0] > section_levels(-1.0)[1]  # Left: the drones lead.
+    assert section_levels(1.0)[1] > section_levels(1.0)[0]  # Right: Gita leads.
 
 
 def test_simulated_frames_flow_to_the_callback():

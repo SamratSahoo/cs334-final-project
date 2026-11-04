@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
+import { AllRobots } from "./components/AllRobots";
+import { DronePanel } from "./components/DronePanel";
 import { GitaPanel } from "./components/GitaPanel";
 import { Header, type Page } from "./components/Header";
 import { Podium } from "./components/Podium";
+import { ReplaySidebar } from "./components/Replay";
 import { ReachyPanel } from "./components/ReachyPanel";
 import { Score } from "./components/Score";
 import { Setup } from "./components/Setup";
@@ -26,7 +29,7 @@ function Banners() {
       )}
       {state?.flourish && !state.estop && (
         <div className="banner flourish" role="status">
-          ✨ Flourish — Gita spins, Reachy dances
+          ✨ Flourish — Gita spins, the drones twirl or pop up
         </div>
       )}
       {notice && <div className="banner info">{notice}</div>}
@@ -41,15 +44,36 @@ function Perform() {
       <Podium />
       <Score />
       <div className="robots-area">
+        <AllRobots />
         <GitaPanel />
         <ReachyPanel />
+        <DronePanel />
       </div>
     </main>
   );
 }
 
+const SIDEBAR_KEY = "orchestra.replays";
+
+function remembered(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_KEY) === "open";
+  } catch {
+    return false;
+  }
+}
+
 export function App() {
   const [page, setPage] = useState<Page>("perform");
+  const [replays, setReplays] = useState(remembered);
+  const toggleReplays = (open: boolean) => {
+    setReplays(open);
+    try {
+      localStorage.setItem(SIDEBAR_KEY, open ? "open" : "closed");
+    } catch {
+      // Private windows: it just will not be remembered.
+    }
+  };
 
   useEffect(() => {
     live.connect();
@@ -57,11 +81,14 @@ export function App() {
 
   return (
     <div className="app">
-      <Header page={page} onPage={setPage} />
+      <Header page={page} onPage={setPage} replays={replays} onReplays={toggleReplays} />
       <Banners />
-      {page === "perform" && <Perform />}
-      {page === "setup" && <Setup />}
-      {page === "sounds" && <Sounds />}
+      <div className={`workspace ${replays ? "with-sidebar" : ""}`}>
+        {replays && <ReplaySidebar onClose={() => toggleReplays(false)} />}
+        {page === "perform" && <Perform />}
+        {page === "setup" && <Setup />}
+        {page === "sounds" && <Sounds />}
+      </div>
     </div>
   );
 }

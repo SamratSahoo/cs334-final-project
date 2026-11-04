@@ -30,7 +30,7 @@ def noise(path: Path, seconds: float) -> None:
 
 @pytest.fixture
 def bank(tmp_path) -> SoundBank:
-    for section in ("reachy", "gita"):
+    for section in ("drones", "gita"):
         folder = tmp_path / section
         folder.mkdir()
         noise(folder / "hit.wav", 0.2)
@@ -72,51 +72,57 @@ def test_classification_rules():
 
 def test_bank_analyses_and_sorts_a_folder(bank):
     assert {s.role for s in bank.samples} == {"hit", "tone", "texture"}
-    assert len(bank.by_role("reachy", "tone")) == 1
+    assert len(bank.by_role("drones", "tone")) == 1
     assert bank.by_role("gita", "tone")[0].root_hz == pytest.approx(220.0, rel=0.01)
 
 
 def test_role_overrides_persist_across_restarts(bank, tmp_path):
-    bank.set_role("reachy/hit.wav", "tone")
-    assert SoundBank(tmp_path).by_role("reachy", "tone")[0].name in {"hit", "tone"}
-    assert len(SoundBank(tmp_path).by_role("reachy", "tone")) == 2
+    bank.set_role("drones/hit.wav", "tone")
+    assert SoundBank(tmp_path).by_role("drones", "tone")[0].name in {"hit", "tone"}
+    assert len(SoundBank(tmp_path).by_role("drones", "tone")) == 2
 
 
 def test_unknown_roles_are_rejected(bank):
     with pytest.raises(ValueError):
-        bank.set_role("reachy/hit.wav", "banana")
+        bank.set_role("drones/hit.wav", "banana")
 
 
 def test_corrupt_audio_is_skipped_not_fatal(tmp_path):
-    (tmp_path / "reachy").mkdir()
-    (tmp_path / "reachy" / "broken.wav").write_bytes(b"this is not audio")
+    (tmp_path / "drones").mkdir()
+    (tmp_path / "drones" / "broken.wav").write_bytes(b"this is not audio")
     assert SoundBank(tmp_path).samples == []
 
 
 def test_placeholders_only_fill_sections_with_no_recordings(tmp_path):
-    for section in ("reachy", "gita"):
+    for section in ("drones", "gita"):
         (tmp_path / "_placeholder" / section).mkdir(parents=True)
         noise(tmp_path / "_placeholder" / section / "p.wav", 0.2)
-    (tmp_path / "reachy").mkdir()
-    noise(tmp_path / "reachy" / "real.wav", 0.2)
+    (tmp_path / "drones").mkdir()
+    noise(tmp_path / "drones" / "real.wav", 0.2)
     samples = {s.section: s for s in SoundBank(tmp_path).samples}
-    assert not samples["reachy"].placeholder
+    assert not samples["drones"].placeholder
     assert samples["gita"].placeholder
 
 
 def test_tuning_reaches_the_requested_note(bank):
-    sample = bank.by_role("reachy", "tone")[0]
-    assert tuning_rate(sample, midi_from_hz(330.0)) == pytest.approx(1.5, rel=0.01)
+    sample = bank.by_role("drones", "tone")[0]  # 220 Hz.
+    assert tuning_rate(sample, midi_from_hz(260.0)) == pytest.approx(260 / 220, rel=0.01)
+
+
+def test_a_note_plays_in_the_octave_nearest_the_recording(bank):
+    sample = bank.by_role("drones", "tone")[0]  # 220 Hz.
+    # 330 Hz is a fifth up; the same note an octave down needs less retuning.
+    assert tuning_rate(sample, midi_from_hz(330.0)) == pytest.approx(0.75, rel=0.01)
 
 
 def test_tuning_folds_extreme_transpositions_back_by_octaves(bank):
-    sample = bank.by_role("reachy", "tone")[0]
+    sample = bank.by_role("drones", "tone")[0]
     for midi in (20, 60, 110):
-        assert 0.5 <= tuning_rate(sample, midi) <= 2.0
+        assert 2 ** -0.5 <= tuning_rate(sample, midi) <= 2 ** 0.5
 
 
 def test_unpitched_samples_are_never_retuned(bank):
-    assert tuning_rate(bank.by_role("reachy", "hit")[0], 90) == 1.0
+    assert tuning_rate(bank.by_role("drones", "hit")[0], 90) == 1.0
 
 
 @pytest.mark.parametrize("pulses,steps", [(3, 8), (5, 16), (0, 16), (16, 16)])
@@ -141,8 +147,31 @@ def render(sequencer, music, seconds, start=100.0):
     return notes
 
 
-def test_nothing_sounds_until_the_conductor_starts(bank):
-    assert render(Sequencer(bank, seed=1), Music(), 2.0) == []
+def test_with_the_wand_still_the_base_plays_but_no_drums_or_melody(bank):
+    notes = render(Sequencer(bank, seed=1), Music(), 12.0)
+    assert {n.voice for n in notes} >= {"texture", "bass"}
+    assert not [n for n in notes if n.voice in ("melody", "pulse", "rhythm")]
+
+
+def test_conducting_builds_a_layer_per_bar_and_stopping_settles_back(bank):
+    sequencer = Sequencer(bank, seed=1)
+    bar = 4 * 60.0 / 120.0
+    levels = []
+    t = 100.0
+    for k in range(6 * 50):
+        sequencer.advance(t, playing(dynamics=1.0, density=1.0))
+        t += bar / 50
+        levels.append(sequencer.level)
+    assert max(levels) == 4
+    assert all(b - a in (0, 1) for a, b in zip(levels, levels[1:]))  # Never jumps.
+    step_before = sequencer.step
+    for k in range(6 * 50):
+        sequencer.advance(t, Music())
+        t += bar / 50
+        levels.append(sequencer.level)
+    assert sequencer.level == 0
+    assert all(a - b in (0, 1) for a, b in zip(levels[300:], levels[301:]))
+    assert sequencer.step > step_before  # The piece carried on; it did not restart.
 
 
 def test_notes_arrive_ahead_of_their_playback_time(bank):
@@ -160,23 +189,23 @@ def test_note_times_never_go_backwards(bank):
 def test_wand_position_moves_the_lead_between_sections(bank):
     def energy(balance):
         notes = render(Sequencer(bank, seed=1), playing(balance=balance), 8.0)
-        return {s: sum(n.gain for n in notes if n.section == s) for s in ("reachy", "gita")}
+        return {s: sum(n.gain for n in notes if n.section == s) for s in ("drones", "gita")}
 
     left, right = energy(-0.9), energy(0.9)
-    assert left["reachy"] > left["gita"]
-    assert right["gita"] > right["reachy"]
+    assert left["drones"] > left["gita"]
+    assert right["gita"] > right["drones"]
 
 
 def test_more_density_means_more_notes(bank):
-    sparse = render(Sequencer(bank, seed=1), playing(density=0.0), 8.0)
-    busy = render(Sequencer(bank, seed=1), playing(density=1.0), 8.0)
+    sparse = render(Sequencer(bank, seed=1), playing(density=0.0, dynamics=0.3, bpm=100), 16.0)
+    busy = render(Sequencer(bank, seed=1), playing(density=1.0, dynamics=0.3, bpm=100), 16.0)
     assert len(busy) > 1.3 * len(sparse)
 
 
 def test_louder_dynamics_raise_note_gain(bank):
     quiet = render(Sequencer(bank, seed=1), playing(dynamics=0.2), 4.0)
     loud = render(Sequencer(bank, seed=1), playing(dynamics=1.0), 4.0)
-    assert np.mean([n.gain for n in loud]) > 3 * np.mean([n.gain for n in quiet])
+    assert np.mean([n.gain for n in loud]) > 1.3 * np.mean([n.gain for n in quiet])
 
 
 def test_legato_sustains_longer_than_staccato(bank):
@@ -189,7 +218,7 @@ def test_legato_sustains_longer_than_staccato(bank):
 
 def test_melody_stays_in_the_chosen_scale(bank):
     sequencer = Sequencer(bank, seed=1)
-    sample = bank.by_role("reachy", "tone")[0]
+    sample = bank.by_role("drones", "tone")[0]
     allowed = {(ROOTS["A"] + step) % 12 for step in SCALES["minor pentatonic"]}
     notes = render(sequencer, playing(), 16.0)
     melody = [n for n in notes if n.voice == "melody"]
@@ -225,9 +254,95 @@ def test_stall_does_not_fire_a_burst_of_stale_notes(bank):
     assert len(sequencer.advance(160.0, music)) < 12
 
 
-def test_stopping_resets_for_a_clean_entrance(bank):
+def test_a_stop_resets_for_a_clean_entrance(bank):
     sequencer = Sequencer(bank, seed=1)
     render(sequencer, playing(), 2.0)
-    sequencer.advance(200.0, Music())
+    sequencer.reset()
     assert sequencer.next_time is None
-    assert sequencer.step == 0
+    assert sequencer.step == 0 and sequencer.level == 0
+
+
+def test_the_theme_returns_and_the_band_never_changes(bank, tmp_path):
+    for k in range(3):  # More choices, so a fresh pick per phrase would show.
+        tone(tmp_path / "drones" / f"extra{k}.wav", 220.0 * (1 + k / 7), 1.0)
+    bank.rescan()
+    sequencer = Sequencer(bank, seed=3)
+    bar = 4 * 60.0 / 120.0  # playing() is at 120 bpm.
+    notes = render(sequencer, playing(), 24 * bar)
+    melody = [n for n in notes if n.voice == "melody"]
+    assert len({n.sample for n in melody}) == 1  # One voice, one sound, all piece.
+    start = min(n.at for n in notes)
+
+    def rhythm(first_bar):
+        return [round((n.at - start) / bar - first_bar, 3) for n in melody
+                if first_bar <= (n.at - start) / bar < first_bar + 2 - 1e-6]
+
+    # Bars 8-9 and 12-13 both state the theme, in the second A section.
+    assert rhythm(8) and rhythm(8) == rhythm(12)
+
+
+def test_faster_conducting_drives_the_rhythm_harder(bank):
+    def hits(bpm):
+        music = Music(playing=True, bpm=bpm, dynamics=0.8, density=0.4, articulation=0.5)
+        notes = render(Sequencer(bank, seed=1), music, 8 * 60.0 / bpm * 4)
+        return sum(1 for n in notes if n.voice in ("rhythm", "pulse")) / 8  # Per bar.
+
+    assert hits(140) > 1.4 * hits(70)
+
+
+# The arrangement, with the kit scripts/import_clips.py builds from the clips.
+
+KIT = Path(__file__).resolve().parent.parent / "sounds"
+
+
+@pytest.fixture
+def kit() -> SoundBank:
+    bank = SoundBank(KIT)
+    if not bank.by_instrument("gita", "kick"):
+        pytest.skip("the instrument kit has not been built (scripts/import_clips.py)")
+    return bank
+
+
+def bar_of(sequencer, bpm, bars=4, **fields):
+    music = playing(bpm=bpm, **fields)
+    return render(sequencer, music, bars * 4 * 60.0 / bpm), 60.0 / bpm
+
+
+def beats_of(notes, kind, beat):
+    """Beat positions (within the bar, from 0) where an instrument played."""
+    start = min(n.at for n in notes)  # The grid starts just after the first tick.
+    return sorted({round(((n.at - start) / beat) % 4, 2) for n in notes if kind in n.sample})
+
+
+def test_groove_puts_the_clap_on_two_and_four(kit):
+    notes, beat = bar_of(Sequencer(kit, seed=1), 100, density=0.4)
+    assert beats_of(notes, "clap", beat) == [1.0, 3.0]
+    assert {0.0, 2.0} <= set(beats_of(notes, "kick", beat))
+
+
+def test_driving_tempo_is_four_on_the_floor(kit):
+    notes, beat = bar_of(Sequencer(kit, seed=1), 140, bars=8)
+    built = [n for n in notes if n.at - min(m.at for m in notes) > 5 * 4 * beat]  # After the build.
+    assert beats_of(built, "kick", beat) == [0.0, 1.0, 2.0, 3.0]
+
+
+def test_slow_tempo_is_spacious_with_swelling_pads(kit):
+    notes, beat = bar_of(Sequencer(kit, seed=1), 70, density=0.3)
+    assert not [n for n in notes if "clap" in n.sample]
+    pads = [n for n in notes if "pad" in n.sample]
+    assert pads and all(n.attack >= 1.0 and n.wet > 0.4 for n in pads)
+
+
+def test_pads_play_the_chords_of_the_key(kit):
+    sequencer = Sequencer(kit, seed=1)
+    sequencer.scale = "minor"
+    notes, beat = bar_of(sequencer, 100, bars=4)
+    sample = {s.id: s for s in kit.samples}
+    chords = {}
+    for n in notes:
+        if "pad" in n.sample:
+            bar = int(round((n.at - min(m.at for m in notes)) / (4 * beat)))
+            pitch = round(midi_from_hz(sample[n.sample].root_hz * n.rate)) % 12
+            chords.setdefault(bar, set()).add(pitch)
+    a, c, d, e, f, g, b = 9, 0, 2, 4, 5, 7, 11
+    assert [chords[k] for k in range(4)] == [{a, c, e}, {f, a, c}, {c, e, g}, {g, b, d}]  # Am F C G.

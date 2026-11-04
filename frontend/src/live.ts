@@ -6,7 +6,7 @@
 
 import { useEffect, useReducer } from "react";
 import { audio } from "./audio";
-import type { BeatEvent, Config, NetInfo, Note, ProbeResult, ScanTopic, Tick } from "./types";
+import type { BeatEvent, Config, NetInfo, Note, ProbeResult, SavedSession, ScanTopic, Tick } from "./types";
 
 const HISTORY_SECONDS = 12;
 
@@ -28,6 +28,7 @@ class Live {
   scan: { topics: ScanTopic[]; domains: number[]; error?: string } | null = null;
   scanning = false;
   notice = "";
+  sessions: SavedSession[] | null = null;
 
   notes: Note[] = [];
   beats: BeatEvent[] = [];
@@ -104,6 +105,9 @@ class Live {
         break;
       case "notice":
         this.setNotice(message.text);
+        break;
+      case "replays":
+        this.sessions = message.sessions;
         break;
     }
   }

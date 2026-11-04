@@ -64,7 +64,10 @@ def wand_drive(
 
     if not music.playing or music.last_beat is None:
         return 0.0, 0.0
-    beats = (now - music.last_beat) * music.bpm / 60.0
+    # A running beat count. last_beat moves on every beat, so time since it only
+    # spans one beat; on its own the sway never swung back, and Gita turned one
+    # way and crept forward for as long as the music played.
+    beats = music.beats_heard + min(1.0, (now - music.last_beat) * music.bpm / 60.0)
     lead = 0.35 + 0.65 * (music.balance + 1.0) / 2.0
     sharp = 1.0 - wand.smoothness
 
