@@ -240,6 +240,7 @@ export interface Note {
   l: number;
   a?: number; // Seconds to swell in over.
   w?: number; // Reverb send, 0..1.
+  f?: number; // Hz to soften above (a lowpass); 0 or absent for none.
 }
 
 export interface BeatEvent {

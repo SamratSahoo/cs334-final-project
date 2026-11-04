@@ -50,18 +50,30 @@ class Audio {
     if (!this.context) {
       const context = new AudioContext({ latencyHint: "interactive" });
       const output = context.createGain();
-      // A limiter, so several loud robots at once cannot clip the speakers.
+      // A gentle glue: a soft, slow compressor evens the mix out without the
+      // pumping a hard limiter gave...
+      const glue = context.createDynamicsCompressor();
+      glue.threshold.value = -20;
+      glue.knee.value = 12;
+      glue.ratio.value = 2.5;
+      glue.attack.value = 0.03;
+      glue.release.value = 0.4;
+      // ...and a limiter after it, only for the rare peak, so nothing clips.
       const limiter = context.createDynamicsCompressor();
-      limiter.threshold.value = -9;
-      limiter.ratio.value = 12;
-      limiter.attack.value = 0.003;
-      limiter.release.value = 0.15;
-      // A gentle cut above 7 kHz, so nothing in the mix turns harsh.
+      limiter.threshold.value = -3;
+      limiter.ratio.value = 20;
+      limiter.attack.value = 0.002;
+      limiter.release.value = 0.25;
+      // Warm, not bright: the highs rolled gently off.
       const air = context.createBiquadFilter();
       air.type = "highshelf";
-      air.frequency.value = 7000;
-      air.gain.value = -4;
-      output.connect(air).connect(limiter).connect(context.destination);
+      air.frequency.value = 5000;
+      air.gain.value = -6;
+      const warmth = context.createBiquadFilter();
+      warmth.type = "lowpass";
+      warmth.frequency.value = 11000;
+      warmth.Q.value = 0.5;
+      output.connect(air).connect(warmth).connect(glue).connect(limiter).connect(context.destination);
       // One shared hall; each note sends to it as much as its instrument wants.
       const convolver = context.createConvolver();
       convolver.buffer = hallImpulse(context);
@@ -118,7 +130,8 @@ class Audio {
     const buffer = this.buffers.get(note.s);
     if (!this.enabled || !context || !buffer || this.clockGap === null) return;
     const when = Math.max(context.currentTime, note.at + this.clockGap + PLAYOUT_DELAY);
-    this.voice(buffer, when, note.g, note.r, note.p, note.l, this.sections[note.sec], note.a ?? 0, note.w ?? 0);
+    this.voice(buffer, when, note.g, note.r, note.p, note.l, this.sections[note.sec], note.a ?? 0, note.w ?? 0,
+      note.f ?? 0);
   }
 
   async audition(sample: Sample) {
@@ -142,6 +155,7 @@ class Audio {
     destination: GainNode,
     attack = 0,
     wet = 0,
+    lowpass = 0,
   ) {
     const context = this.context!;
     const source = context.createBufferSource();
@@ -150,25 +164,34 @@ class Audio {
     const level = context.createGain();
     const panner = context.createStereoPanner();
     panner.pan.value = pan;
-    source.connect(level).connect(panner).connect(destination);
+    if (lowpass > 0) {
+      // Each instrument softened above its own frequency: warmth.
+      const soften = context.createBiquadFilter();
+      soften.type = "lowpass";
+      soften.frequency.value = lowpass;
+      soften.Q.value = 0.6;
+      source.connect(soften).connect(level);
+    } else {
+      source.connect(level);
+    }
+    level.connect(panner).connect(destination);
     if (wet > 0 && this.reverb) {
       const send = context.createGain();
       send.gain.value = wet;
       panner.connect(send).connect(this.reverb);
     }
 
-    if (attack > 0) {
-      // A swell, not a start: pads breathe in.
-      level.gain.setValueAtTime(0, when);
-      level.gain.linearRampToValueAtTime(gain, when + attack);
-    } else {
-      level.gain.setValueAtTime(gain, when);
-    }
+    // A swell, not a start: pads breathe in, and even a pluck begins with a
+    // few milliseconds of fade, so nothing clicks.
+    const rise = Math.max(0.004, attack);
+    level.gain.setValueAtTime(0, when);
+    level.gain.linearRampToValueAtTime(gain, when + rise);
     if (length > 0) {
-      // Fade rather than cut: stopping a sample dead makes an audible click.
-      level.gain.setTargetAtTime(0, when + length, Math.max(0.015, length * 0.15));
+      // A long, soft tail rather than a cut: notes melt into the reverb.
+      const tail = Math.max(0.08, length * 0.35);
+      level.gain.setTargetAtTime(0, when + Math.max(length, rise), tail);
       source.start(when);
-      source.stop(when + length + Math.max(0.15, length));
+      source.stop(when + length + tail * 5);
     } else {
       source.start(when);
     }

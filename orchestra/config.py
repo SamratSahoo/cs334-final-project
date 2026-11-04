@@ -80,8 +80,10 @@ class Settings:
     drone_height_max: float = 1.3
 
     meter: int = 4
-    scale: str = "minor"  # Seven notes, so the chords are full triads (Am - F - C - G in A).
-    root: str = "A"
+    # A major pentatonic melody over full major triads: in F, F - Dm - Bb - C,
+    # the warm, soothing turn of the Musique Machinique score.
+    scale: str = "major pentatonic"
+    root: str = "F"
     sensitivity: float = 1.0
     master: float = 0.9
 

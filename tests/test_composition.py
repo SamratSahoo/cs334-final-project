@@ -153,25 +153,24 @@ def test_with_the_wand_still_the_base_plays_but_no_drums_or_melody(bank):
     assert not [n for n in notes if n.voice in ("melody", "pulse", "rhythm")]
 
 
-def test_conducting_builds_a_layer_per_bar_and_stopping_settles_back(bank):
+def test_conducting_brings_layers_in_gradually_and_stopping_lets_them_fade(bank):
     sequencer = Sequencer(bank, seed=1)
-    bar = 4 * 60.0 / 120.0
-    levels = []
-    t = 100.0
-    for k in range(6 * 50):
+    bar = 4 * 60.0 / sequencer.tempo
+    t, mixes = 100.0, []
+    for k in range(int(30.0 / 0.02)):
         sequencer.advance(t, playing(dynamics=1.0, density=1.0))
-        t += bar / 50
-        levels.append(sequencer.level)
-    assert max(levels) == 4
-    assert all(b - a in (0, 1) for a, b in zip(levels, levels[1:]))  # Never jumps.
+        t += 0.02
+        mixes.append(list(sequencer.mix))
+    assert sequencer.level == 4
+    # No layer ever jumps: a full fade in or out takes at least 2 s (100 ticks here).
+    worst = max(abs(b[k] - a[k]) for a, b in zip(mixes, mixes[1:]) for k in range(5))
+    assert worst < 0.01
     step_before = sequencer.step
-    for k in range(6 * 50):
+    for k in range(int(30.0 / 0.02)):
         sequencer.advance(t, Music())
-        t += bar / 50
-        levels.append(sequencer.level)
-    assert sequencer.level == 0
-    assert all(a - b in (0, 1) for a, b in zip(levels[300:], levels[301:]))
-    assert sequencer.step > step_before  # The piece carried on; it did not restart.
+        t += 0.02
+    assert sequencer.level == 0 and max(sequencer.mix[1:]) == 0.0  # Faded back to the base...
+    assert sequencer.step > step_before  # ...without the piece restarting.
 
 
 def test_notes_arrive_ahead_of_their_playback_time(bank):
@@ -202,10 +201,11 @@ def test_more_density_means_more_notes(bank):
     assert len(busy) > 1.3 * len(sparse)
 
 
-def test_louder_dynamics_raise_note_gain(bank):
-    quiet = render(Sequencer(bank, seed=1), playing(dynamics=0.2), 4.0)
-    loud = render(Sequencer(bank, seed=1), playing(dynamics=1.0), 4.0)
-    assert np.mean([n.gain for n in loud]) > 1.3 * np.mean([n.gain for n in quiet])
+def test_louder_strokes_swell_the_music(bank):
+    quiet = render(Sequencer(bank, seed=1), playing(dynamics=0.2), 16.0)
+    loud = render(Sequencer(bank, seed=1), playing(dynamics=1.0), 16.0)
+    late = lambda notes: [n.gain for n in notes if n.at > 108.0]  # Once the swell has come in.
+    assert np.mean(late(loud)) > 1.2 * np.mean(late(quiet))
 
 
 def test_legato_sustains_longer_than_staccato(bank):
@@ -213,7 +213,8 @@ def test_legato_sustains_longer_than_staccato(bank):
         notes = render(Sequencer(bank, seed=1), playing(articulation=articulation), 8.0)
         return np.mean([n.length for n in notes if n.voice == "melody"])
 
-    assert length(1.0) > 3 * length(0.0)
+    # Notes are held into the next by design; crisp gestures shorten them a little.
+    assert length(1.0) > 1.2 * length(0.0)
 
 
 def test_melody_stays_in_the_chosen_scale(bank):
@@ -267,27 +268,33 @@ def test_the_theme_returns_and_the_band_never_changes(bank, tmp_path):
         tone(tmp_path / "drones" / f"extra{k}.wav", 220.0 * (1 + k / 7), 1.0)
     bank.rescan()
     sequencer = Sequencer(bank, seed=3)
-    bar = 4 * 60.0 / 120.0  # playing() is at 120 bpm.
-    notes = render(sequencer, playing(), 24 * bar)
-    melody = [n for n in notes if n.voice == "melody"]
-    assert len({n.sample for n in melody}) == 1  # One voice, one sound, all piece.
-    start = min(n.at for n in notes)
+    bar = 4 * 60.0 / 64.0  # playing() at 120 bpm is heard in half time, at the calm floor.
+    notes = render(sequencer, playing(), 34 * bar)
+    lead = sequencer._voices["lead"]
+    melody = [n for n in notes if n.sample == lead.id]
+    assert melody and sequencer._voices["lead"] is lead  # One sound for the theme, all piece.
+    starts = sorted({n.at for n in notes if n.voice == "texture" and n.attack >= 1.0})  # One pad chord a bar.
 
     def rhythm(first_bar):
-        return [round((n.at - start) / bar - first_bar, 3) for n in melody
-                if first_bar <= (n.at - start) / bar < first_bar + 2 - 1e-6]
+        a, b = starts[first_bar], starts[first_bar + 2]
+        return [round((n.at - a) / (b - a) * 32) for n in melody if a <= n.at < b - 1e-6]  # In sixteenths.
 
-    # Bars 8-9 and 12-13 both state the theme, in the second A section.
-    assert rhythm(8) and rhythm(8) == rhythm(12)
+    # Bars 24-25 and 28-29 both state the theme, in the last A section.
+    assert rhythm(24) and rhythm(24) == rhythm(28)
 
 
-def test_faster_conducting_drives_the_rhythm_harder(bank):
-    def hits(bpm):
-        music = Music(playing=True, bpm=bpm, dynamics=0.8, density=0.4, articulation=0.5)
-        notes = render(Sequencer(bank, seed=1), music, 8 * 60.0 / bpm * 4)
-        return sum(1 for n in notes if n.voice in ("rhythm", "pulse")) / 8  # Per bar.
+def test_faster_conducting_fills_the_music_out_but_keeps_it_calm(bank):
+    def run(bpm):
+        sequencer = Sequencer(bank, seed=1)
+        music = Music(playing=True, bpm=bpm, dynamics=0.6, density=0.4, articulation=0.5)
+        notes = render(sequencer, music, 24.0)
+        bars = (sequencer.step - 0) / sequencer.steps_per_bar
+        return sum(1 for n in notes if n.voice in ("rhythm", "pulse")) / bars, sequencer.tempo
 
-    assert hits(140) > 1.4 * hits(70)
+    slow, slow_tempo = run(70)
+    fast, fast_tempo = run(160)
+    assert fast > 1.4 * slow  # Fuller...
+    assert fast_tempo <= 104.0 + 1e-6  # ...but heard in half time, not frantic.
 
 
 # The arrangement, with the kit scripts/import_clips.py builds from the clips.
@@ -320,10 +327,11 @@ def test_groove_puts_the_clap_on_two_and_four(kit):
     assert {0.0, 2.0} <= set(beats_of(notes, "kick", beat))
 
 
-def test_driving_tempo_is_four_on_the_floor(kit):
-    notes, beat = bar_of(Sequencer(kit, seed=1), 140, bars=8)
-    built = [n for n in notes if n.at - min(m.at for m in notes) > 5 * 4 * beat]  # After the build.
-    assert beats_of(built, "kick", beat) == [0.0, 1.0, 2.0, 3.0]
+def test_even_driven_hard_the_pulse_stays_gentle(kit):
+    notes, beat = bar_of(Sequencer(kit, seed=1), 104, bars=16, density=1.0, dynamics=1.0)
+    kicks = beats_of(notes, "kick", beat)
+    assert set(kicks) <= {0.0, 2.0}  # Kick on the strong beats only: never four on the floor.
+    assert not [n for n in notes if "openhat" in n.sample]  # And no crashes.
 
 
 def test_slow_tempo_is_spacious_with_swelling_pads(kit):
@@ -348,22 +356,19 @@ def test_pads_play_the_chords_of_the_key(kit):
     assert [chords[k] for k in range(4)] == [{a, c, e}, {f, a, c}, {c, e, g}, {g, b, d}]  # Am F C G.
 
 
-def test_circles_dress_the_music_up_with_a_run_a_sparkle_and_a_crash(kit):
+def test_circles_dress_the_music_up_gently_with_a_run_and_a_ripple(kit):
     sequencer = Sequencer(kit, seed=1)
     sequencer.scale = "minor"
     music = playing(bpm=100, dynamics=0.5, density=0.3)
     plain = render(sequencer, music, 4.8)
     sequencer.fancy = True
     fancy = render(sequencer, music, 4.8, start=104.8)
-    assert sequencer.level >= 3  # Circles fill the band out.
     sequencer.fancy = False
     after = render(sequencer, music, 4.8, start=109.6)
     bells = lambda notes: [n for n in notes if "bell" in n.sample]
-    assert len(bells(fancy)) > 2.5 * len(bells(plain))
-    assert {n.pan for n in bells(fancy)} >= {0.55, -0.55}  # Rippling left and right.
-    # It opens on a rising run: the run's notes sweep across the stereo field
-    # (the arpeggio sits at its own place, the ripple at either side).
-    run = sorted((n for n in bells(fancy) if abs(n.pan) != 0.55 and n.pan != PAN["arp"]), key=lambda n: n.at)
-    assert len(run) >= 8
-    assert [n.rate for n in run] == sorted(n.rate for n in run)
-    assert any("openhat" in n.sample for n in after[:40])  # And closes on a crash.
+    assert len(bells(fancy)) > 1.8 * len(bells(plain))
+    assert {n.pan for n in bells(fancy)} >= {0.4, -0.4}  # Rippling gently side to side.
+    run = sorted((n for n in bells(fancy) if abs(n.pan) != 0.4 and n.pan != PAN["arp"]), key=lambda n: n.at)
+    assert len(run) >= 6
+    assert [n.rate for n in run] == sorted(n.rate for n in run)  # It opens on a rising run.
+    assert not [n for n in after if "openhat" in n.sample]  # And ends without a crash.
