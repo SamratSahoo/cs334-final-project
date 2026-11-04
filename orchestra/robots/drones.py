@@ -74,18 +74,23 @@ FLOURISH_STAGGER = 0.3  # Seconds between drones, so the twirl ripples across.
 FLOURISH_YAW = 0.9
 # Backflips, when the conductor draws circles. A flip drops the drone and
 # carries it back, so each needs height, charge and clear air behind it.
-FLIP_MIN_HEIGHT = 0.9  # Metres up before it may flip.
-FLIP_CLIMB_TO = 1.1  # A drone a little lower climbs to here first...
-FLIP_CLIMB_SECONDS = 3.0  # ...for this long at most.
+# Measured in the Kitchen: a clean flip from a steady hover dropped 0.14 m and
+# carried the drone 0.48 m. One started while still climbing fast rose, fell
+# 0.9 m to just off the floor and ended 1.4 m away. So: steady first, and high.
+FLIP_MIN_HEIGHT = 1.1  # Metres up before it may flip.
+FLIP_CLIMB_TO = 1.3  # A drone lower than that climbs to here first...
+FLIP_CLIMB_SECONDS = 4.0  # ...and settles, for this long at most.
 # Below this the drone's own firmware seems to refuse flips (one at 46% did
 # nothing). The dashboard tries anyway and says so; it costs only a moment.
 FLIP_LOW_BATTERY = 50
-FLIP_TRAVEL = 0.4  # Metres back it may land from where it started.
+FLIP_TRAVEL = 0.6  # Metres back it may land from where it started.
+FLIP_STEADY = 0.25  # m/s: it must be this still (any direction) to flip.
 FLIP_CLEARANCE = 0.6  # Metres from that landing spot to any other drone...
 FLIP_CONDUCTOR = 1.0  # ...and to the conductor's wand.
-FLIP_SECONDS = 1.6  # A flip from start to steady again: no steering meanwhile.
+FLIP_SECONDS = 1.2  # A flip itself: no steering meanwhile. Not longer, or a bad
+# landing goes uncorrected (the hold and height pick it up straight after).
 FLIP_STAGGER = 0.5  # Seconds between drones, so they go one after another.
-FLIP_COOLDOWN = 8.0
+FLIP_COOLDOWN = 5.0  # Per drone: circling on and on flips each this often at most.
 
 LOW_BATTERY = 20  # Percent. Takeoff is refused below this.
 SEND_HZ = 20.0
@@ -137,15 +142,14 @@ HEIGHT_POWER = 0.6  # Throttle cap in Height mode; the power limit still caps th
 # drone's heading is known, roll and pitch pull it back.
 HOLD_SETTLE = 1.0  # Seconds of steady flight before its heading test.
 # The heading test: a push and the same back, so the drone does not coast off.
-HOLD_TEST_STICK = 0.3
+HOLD_TEST_STICK = 0.4  # 0.3 moved one drone 5 cm, no more than its drift.
 HOLD_TEST_STEPS = (("settle", 0.5), ("pitch+", 0.5), ("pitch-", 0.5), ("coast", 0.6),
                    ("roll+", 0.5), ("roll-", 0.5), ("coast", 0.6))
-HOLD_TEST_MIN_MOVE = 0.03  # Metres the farthest point must reach.
+HOLD_TEST_MIN_MOVE = 0.05  # Metres the farthest point must reach.
 # These drones coast: a stick sets their acceleration more than their speed,
 # so the hold leans on braking.
 HOLD_KP = 0.9  # Stick per metre off its spot.
 HOLD_KD = 1.1  # Stick per m/s, braking.
-HOLD_DEADBAND = 0.04  # Metres: closer than this, leave it be.
 HOLD_MAX = 0.35  # The most stick the hold uses: a correction, never a dash.
 # A drone's own drift is steady (one leaned 10 cm off for 15 s against the
 # hold's pull), so a slow integral takes it out. Capped, so it cannot wind up.
@@ -161,6 +165,12 @@ HOLD_RETEST = 0.35  # Metres off, and...
 HOLD_RETEST_SPEED = 0.1  # ...still going away this fast (m/s).
 HOLD_RETRIES = 2  # Tests again this many times before giving up the hold.
 HOLD_GRACE = 2.0  # Seconds a new hold has to brake before it is judged.
+# A wrong heading shows sooner than that: the drone moves against the push.
+# (One pushed on a wrong heading went 0.8 m in 2 s.)
+HOLD_AGAINST_SPEED = 0.12  # m/s against the way it is pushed...
+HOLD_AGAINST_SECONDS = 0.4  # ...for this long, while pushed at least...
+HOLD_AGAINST_PUSH = 0.12  # ...this hard: test again at once.
+HOLD_RETRIES_RESET = 10.0  # Seconds of good holding that earn the retries back.
 HOLD_AWAY_SECONDS = 0.6  # Going away this long, past HOLD_RETEST, is proof.
 HOLD_GIVE_UP = 0.6  # Metres off its spot while holding: the heading is wrong; stop pulling.
 LOST_HOVER_SECONDS = 0.4
@@ -817,6 +827,10 @@ class DroneFleet:
         self._scene_version = -1
         self._flips: list[tuple[float, int]] = []
         self._flip_climb: dict[int, float] = {}  # Drone -> until when it climbs to flip height.
+        self._flipped: dict[int, float] = {}  # Drone -> when it last flipped.
+        self._against_since: dict[int, float] = {}
+        self._hold_prev: dict[int, tuple[np.ndarray, np.ndarray]] = {}  # (velocity, push) last tick.
+        self._hold_accel: dict[int, np.ndarray] = {}
         self._test_height: dict[int, float] = {}  # Height held through each heading test.
         self._slide: dict[int, list] = {}  # Velocities over the step before a nudge.
         self._hold_started: dict[int, float] = {}
@@ -1105,7 +1119,7 @@ class DroneFleet:
         names of those that will flip; why the others will not is in the
         message.
         """
-        if self.mode != "wand" or self.stopped or not self._height_mode or now - self._last_flip < FLIP_COOLDOWN:
+        if self.mode != "wand" or self.stopped or not self._height_mode:
             return []
         chosen, reasons = [], []
         when = now
@@ -1123,7 +1137,6 @@ class DroneFleet:
             elif unit.link.status().get("state") in FLYING_STATES:
                 reasons.append(f"{name}: {why}")
         if chosen or reasons:
-            self._last_flip = now if chosen else self._last_flip
             head = f"Circles: backflip{'s' if len(chosen) > 1 else ''} for {', '.join(chosen)}" if chosen else "Circles, but no backflips"
             self.message = head + ("; " + "; ".join(reasons) if reasons else "")
         return chosen
@@ -1137,6 +1150,8 @@ class DroneFleet:
         fix = self.fix(unit, now)
         if status.get("state") != "flight":
             return "not in steady flight"
+        if now - self._flipped.get(unit.index, -math.inf) < FLIP_COOLDOWN:
+            return "it flipped a moment ago"
         if hold is None or hold.phase != "flying" or hold.heading is None:
             return "its heading is not known yet, so which way is back is not either"
         if fix is None or fix.pos is None or fix.age > LOST_HOVER_SECONDS:
@@ -1144,6 +1159,8 @@ class DroneFleet:
         lowest = FLIP_MIN_HEIGHT - (FLIP_CLIMB_TO - FLIP_MIN_HEIGHT + 0.5 if climbing else 0.0)
         if float(fix.pos[1]) < lowest:
             return f"only {fix.pos[1]:.2f} m up (it needs {FLIP_MIN_HEIGHT:.1f} m)"
+        if not climbing and float(np.linalg.norm(fix.vel)) > FLIP_STEADY:
+            return f"still moving ({np.linalg.norm(fix.vel):.2f} m/s)"
         lands = fix.pos - forward_of(hold.heading) * FLIP_TRAVEL
         for other in self.units:
             if other is unit:
@@ -1172,10 +1189,11 @@ class DroneFleet:
             if why is None:
                 unit.link.flip()
                 unit.flip_until = now + FLIP_SECONDS
+                self._flipped[index] = now
                 self._flip_climb.pop(index, None)
                 self._hold_i[unit.index] = np.zeros(2)
-            elif why.startswith("only") and now < self._flip_climb.get(index, -math.inf):
-                waiting.append((now + 0.1, index))  # Still climbing to flip height.
+            elif (why.startswith("only") or why.startswith("still moving")) and now < self._flip_climb.get(index, -math.inf):
+                waiting.append((now + 0.1, index))  # Still climbing to flip height, or settling.
             else:
                 self._flip_climb.pop(index, None)
                 self.message = f"No backflip for {COLORS[index]['name']}: {why}"
@@ -1586,6 +1604,8 @@ class DroneFleet:
                     self._hold_i[unit.index] = np.zeros(2)
                     self._hold_started[unit.index] = self._last_now
                     self._away_since.pop(unit.index, None)
+                    self._hold_prev.pop(unit.index, None)
+                    self._hold_accel.pop(unit.index, None)
                     hold.status = "Holding its spot" + (f"; {hold.note}" if hold.note else "")
                     return 0.0, 0.0
         if hold.id_tries < HOLD_RETRIES:
@@ -1618,8 +1638,33 @@ class DroneFleet:
             self._away_since.pop(unit.index, None)
         settled = now - self._hold_started.get(unit.index, now) > HOLD_GRACE
         going = now - self._away_since.get(unit.index, now) > HOLD_AWAY_SECONDS
+        # A wrong heading shows sooner in which way it speeds up: pushed on the
+        # right heading a drone speeds up along the push (even while it is
+        # still braking out of a slide); on a wrong one, against it. Speed and
+        # push are both measured, so this needs no grace period.
+        vel = fix.vel[[0, 2]]
+        last_vel, last_push = self._hold_prev.get(unit.index, (vel, np.zeros(2)))
+        dt = self._hold_dt
+        if dt > 0:
+            sped = (vel - last_vel) / dt
+            accel = self._hold_accel.get(unit.index, sped)
+            accel = accel + (sped - accel) * min(1.0, dt / 0.15)
+            self._hold_accel[unit.index] = accel
+        else:
+            accel = self._hold_accel.get(unit.index, np.zeros(2))
+        size = float(np.hypot(*last_push))
+        if size > HOLD_AGAINST_PUSH and float(np.dot(accel, last_push / size)) < -0.15 and \
+                float(np.dot(vel, last_push / size)) < -HOLD_AGAINST_SPEED:
+            self._against_since.setdefault(unit.index, now)
+        else:
+            self._against_since.pop(unit.index, None)
+        against = now - self._against_since.get(unit.index, now) > HOLD_AGAINST_SECONDS
+        if now - self._hold_started.get(unit.index, now) > HOLD_RETRIES_RESET:
+            self._retests[unit.index] = 0  # A good long hold earns its retries back.
         # Far off counts only if it is not already on its way back.
-        if settled and ((distance > HOLD_GIVE_UP and away > 0.0) or going):
+        if against or (settled and ((distance > HOLD_GIVE_UP and away > 0.0) or going)):
+            self._hold_prev.pop(unit.index, None)
+            self._against_since.pop(unit.index, None)
             self._hold_i[unit.index] = np.zeros(2)
             if self._retests.get(unit.index, 0) < HOLD_RETRIES:
                 self._retests[unit.index] = self._retests.get(unit.index, 0) + 1
@@ -1631,20 +1676,20 @@ class DroneFleet:
                 hold.status = "No position hold: it kept moving away while held"
                 self.message = f"{name}: stopped holding its spot (it kept moving away)"
             return 0.0, 0.0
-        dt = self._hold_dt
         integral = self._hold_i.setdefault(unit.index, np.zeros(2))
         if distance < HOLD_I_ZONE:
             integral += off * dt
             size = float(np.hypot(*integral)) * HOLD_KI
             if size > HOLD_I_MAX:
                 integral *= HOLD_I_MAX / size
-        if distance < HOLD_DEADBAND and float(np.hypot(fix.vel[0], fix.vel[2])) < 0.05:
-            push = HOLD_KI * integral  # Still leaning against the drift.
-        else:
-            push = HOLD_KP * off - HOLD_KD * fix.vel[[0, 2]] + HOLD_KI * integral
+        # No dead band: inside one only the integral acted, with nothing to
+        # brake it, and the drone circled slowly at the band's edge. The
+        # mocap's noise (a millimetre or so) is far below what moves a drone.
+        push = HOLD_KP * off - HOLD_KD * fix.vel[[0, 2]] + HOLD_KI * integral
         size = float(np.hypot(*push))
         if size > HOLD_MAX:
             push *= HOLD_MAX / size
+        self._hold_prev[unit.index] = (vel.copy(), push.copy())
         # The heading from its test. The mocap's marker fit is no help here:
         # it flips a drone's yaw by 90-180 degrees when markers swap (that
         # turned one hold's aim round mid-flight), and these drones hold their
@@ -1777,6 +1822,7 @@ class DroneFleet:
             pilot = self.formation.pilots.get(unit.index)
             if self._height_mode and unit.index in self._holds:
                 pilot = self._holds[unit.index]  # Height mode's hold, in the same place on the page.
+                pilot.target = pilot.home  # Its spot, so recordings show how far it drifted.
             entry["formation"] = None if pilot is None else {
                 "phase": pilot.phase,
                 "status": pilot.status,

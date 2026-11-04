@@ -1139,14 +1139,16 @@ def test_circles_backflip_the_drones_one_after_another_and_they_come_home():
     assert names == ["Red", "Blue", "Orange"]
     began = {}
     start = t
-    t = fly_still(fleet, t, 7.0, each=lambda now: [began.setdefault(u.index, now) for u in fleet.units if u.link.state == "flip"])
+    t = fly_still(fleet, t, 8.0, each=lambda now: [began.setdefault(u.index, now) for u in fleet.units if u.link.state == "flip"])
     assert sorted(began) == [0, 1, 2]
     order = [began[i] for i in range(3)]
     assert all(b - a >= 0.45 for a, b in zip(order, order[1:]))  # One after another.
     for u in fleet.units:
         assert u.link.state == "flight"
         assert math.hypot(u.link.x - homes[u.index][0], u.link.z - homes[u.index][2]) < 0.1  # Back over its spot.
-    assert t - start < 8.0 and fleet.backflip(t, None) == []  # Not again straight away.
+    # Each drone waits FLIP_COOLDOWN after its flip; circling on flips it again then.
+    assert "flipped a moment ago" in (fleet._why_not_flip(fleet.units[0], fleet._flipped[0] + 2.0, None) or "")
+    assert fleet._why_not_flip(fleet.units[0], t, None) is None
 
 
 def test_a_drone_below_flip_height_climbs_first_then_flips():
@@ -1235,3 +1237,48 @@ def test_a_heading_test_while_sliding_and_chasing_the_wand_still_works(heading):
     hold = fleet._holds[0]
     assert hold.phase == "flying", hold.status
     assert abs(math.remainder(hold.heading - heading, 2 * math.pi)) < math.radians(15)
+
+
+
+def test_a_drone_still_climbing_waits_until_steady_to_flip():
+    """Regression: Blue flipped while still climbing to flip height, rose, fell
+    0.9 m to just off the floor and ended 1.4 m away."""
+    fleet, t = flying_height_fleet(count=1, band=(0.5, 0.7))
+    link = fleet.units[0].link
+    assert fleet.backflip(t, None) == ["Red"]
+    seen = []
+    t = fly_still(fleet, t, 6.0, each=lambda now: seen.append((link.state, fleet.fix(fleet.units[0], now).vel.copy())))
+    first = next(i for i, (state, _) in enumerate(seen) if state == "flip")  # It flipped...
+    assert np.linalg.norm(seen[first - 1][1]) <= 0.25 + 1e-6  # ...from a steady hover.
+
+
+def test_a_wrong_heading_is_caught_within_a_second_not_after_metres():
+    """Regression: on a wrong heading Blue was pushed 0.8 m in 2 s before the
+    hold noticed."""
+    fleet, link, home = coasting_fleet(heading=0.4)
+    fleet.takeoff()
+    t = fly_for(fleet, link, 0.0, 12.0)
+    hold = fleet._holds[0]
+    hold.heading += math.radians(180)  # As if its test had come out back to front.
+    link.vx += 0.15  # Off its spot, so the hold pushes.
+    start = (link.x, link.z)
+    caught = []
+    t = fly_for(fleet, link, t, 3.0, each=lambda k: caught.append((k, link.x, link.z))
+                if hold.phase != "flying" and not caught else None)
+    k, x, z = caught[0]
+    assert k * 0.01 < 1.2  # Caught within about a second...
+    assert math.hypot(x - start[0], z - start[1]) < 0.3  # ...having gone a fraction of the 0.8 m.
+
+
+@pytest.mark.parametrize("heading", [0.0, 2.0])
+def test_holding_through_slides_and_shoves_never_mistakes_braking_for_a_wrong_heading(heading):
+    fleet, link, home = coasting_fleet(heading=heading)
+    fleet.takeoff()
+    t = fly_for(fleet, link, 0.0, 12.0)
+
+    def shove(k):
+        if k % 400 == 0:
+            link.vx += 0.3 * (1 if (k // 400) % 2 else -1)
+            link.vz += 0.2
+    t = fly_for(fleet, link, t, 20.0, breeze=0.02, each=shove)
+    assert fleet._holds[0].phase == "flying" and not fleet._retests.get(0)

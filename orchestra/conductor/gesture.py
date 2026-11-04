@@ -202,9 +202,9 @@ class CircleDetector:
     least MIN_TURNS times, keep a steady radius, and be about as wide as tall.
 
     `circling` holds while that stays true (and RELEASE seconds after), for
-    anything that lasts as long as the gesture. `started` fires once as it
-    begins, at most every COOLDOWN seconds, for anything that should happen
-    once per gesture.
+    anything that lasts as long as the gesture. `started` fires as it begins
+    (at most every COOLDOWN seconds) and again every REPEAT seconds while it
+    goes on, for anything that should happen now and then while it lasts.
     """
 
     WINDOW = 1.6  # Seconds of path looked at.
@@ -218,7 +218,8 @@ class CircleDetector:
     RADIUS = (0.06, 0.6)  # Metres.
     MAX_WOBBLE = 0.35  # Spread of the radius, as a share of it.
     RELEASE = 0.6
-    COOLDOWN = 8.0
+    COOLDOWN = 4.0
+    REPEAT = 4.0  # Circling on and on fires again this often (one burst did 9 s).
     EVERY = 1 / 30  # Seconds between checks; the path changes slowly.
 
     def __init__(self) -> None:
@@ -243,7 +244,8 @@ class CircleDetector:
         if t - self._checked >= self.EVERY:
             self._checked = t
             if self._is_circle():
-                if not self.circling and t - self._last_start > self.COOLDOWN:
+                if (not self.circling and t - self._last_start > self.COOLDOWN) or (
+                        self.circling and t - self._last_start > self.REPEAT):
                     self._last_start = t
                     started = True
                 self.circling = True

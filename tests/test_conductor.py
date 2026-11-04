@@ -277,10 +277,11 @@ def circle(rev_per_s=1.5, radius=0.2, tilt=0.3):
 
 
 @pytest.mark.parametrize("rev_per_s, radius", [(1.5, 0.2), (0.9, 0.3), (2.2, 0.1)])
-def test_circles_are_noticed_once_and_held_while_they_last(rev_per_s, radius):
-    starts, circling = trace(circle(rev_per_s, radius), 6.0)
-    assert len(starts) == 1 and starts[0] < 2.2  # Noticed within about two turns.
-    assert circling > 0.6
+def test_circles_are_noticed_and_fire_again_every_few_seconds_while_they_last(rev_per_s, radius):
+    starts, circling = trace(circle(rev_per_s, radius), 10.0)
+    assert starts[0] < 2.2  # Noticed within about two turns...
+    assert len(starts) == 3 and all(3.9 < b - a < 4.3 for a, b in zip(starts, starts[1:]))  # ...then every 4 s.
+    assert circling > 0.75
 
 
 def test_the_other_way_round_counts_too():
@@ -303,9 +304,9 @@ def test_shakes_waves_and_figure_eights_are_not_circles():
         assert starts == [] and circling == 0.0
 
 
-def test_circling_again_soon_after_does_not_fire_again():
+def test_circling_again_straight_after_waits_out_the_cooldown():
     path = circle()
     still = lambda t: path(0.0)
-    joined = lambda t: path(t) if t < 3.0 or t > 4.0 else still(t)
-    starts, _ = trace(joined, 7.0)
-    assert len(starts) == 1  # The second burst is inside the cooldown.
+    joined = lambda t: path(t) if t < 2.5 or t > 3.2 else still(t)
+    starts, _ = trace(joined, 5.0)
+    assert len(starts) == 1  # The second burst began inside the 4 s cooldown.
