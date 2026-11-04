@@ -89,6 +89,7 @@ class Engine:
         self.wand = WandFeatures(t=0.0)
         self.estopped = False
         self.last_flourish: float | None = None
+        self.last_circle: float | None = None
         self._pinned_since: float | None = None
         self._gita_seeded = -1
         self._recaptured = -math.inf
@@ -269,6 +270,12 @@ class Engine:
             self._pending_beats.append(self.wand.beat)
         if self.wand.flourish:
             self._fire_flourish(t)
+        if self.wand.circle:
+            flipping = self.drones.backflip(t, np.array(self.wand.tip))
+            self.last_circle = t
+            if flipping:
+                self.notices.append(f"Circles! Backflip{'s' if len(flipping) > 1 else ''}: {', '.join(flipping)}")
+
 
         self._recentre_if_pinned(t)
         self._check_ends(t, pose)
@@ -325,6 +332,8 @@ class Engine:
             self.sequencer.reset()
             notes: list[Note] = []
         else:
+            # The music turns fancy for as long as the circles last.
+            self.sequencer.fancy = self.wand.circling
             notes = self.sequencer.advance(now, self.music)
         self._pending_notes.extend(notes)
         self.gita.update(dt, now, self.wand, self.music)
@@ -388,6 +397,7 @@ class Engine:
             "t": now,
             "estop": self.estopped,
             "flourish": self.last_flourish is not None and now - self.last_flourish < 2.5,
+            "circling": self.wand.circling,
             "mocap": self._mocap_snapshot(now),
             "wand": {
                 "tracked": wand.tracked,

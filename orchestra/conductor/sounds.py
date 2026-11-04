@@ -216,18 +216,23 @@ class SoundBank:
         return [asdict(sample) for sample in self.samples]
 
 
-def tuning_rate(sample: Sample, midi_note: float) -> float:
-    """Playback rate that makes this sample sound the given note."""
+def tuning_rate(sample: Sample, midi_note: float, reach: float = 0.5) -> float:
+    """Playback rate that makes this sample sound the given note.
+
+    Far-off transpositions turn a recording into a chipmunk or a rumble, so the
+    note is played in whichever octave keeps it within `reach` octaves of the
+    recording's own pitch: half an octave either way, normally. Parts that
+    mean a different octave (a run that climbs, a line doubled an octave up)
+    ask for more, or they would fold back onto the octave they started from.
+    """
     if sample.root_hz is None:
         return 1.0
     target_hz = 440.0 * 2.0 ** ((midi_note - 69.0) / 12.0)
     rate = target_hz / sample.root_hz
-    # Far-off transpositions turn a recording into a chipmunk or a rumble, so
-    # play the note in whichever octave sits nearest the recording's own pitch:
-    # never more than half an octave of retuning either way.
-    while rate > SQRT2:
+    limit = 2.0 ** reach
+    while rate > limit:
         rate /= 2.0
-    while rate < 1.0 / SQRT2:
+    while rate < 1.0 / limit:
         rate *= 2.0
     return rate
 

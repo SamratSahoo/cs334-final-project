@@ -191,6 +191,92 @@ class FlourishDetector:
         return False
 
 
+class CircleDetector:
+    """Notices the wand tracing circles: round loops, one after another, all
+    the same way round.
+
+    A conducting pattern loops too, but it turns back on itself every beat, so
+    its angle around its own centre keeps reversing; a circle keeps winding
+    the same way. Over the last WINDOW seconds the tip's path is laid flat on
+    its own best plane, whichever way that faces, and must wind round at
+    least MIN_TURNS times, keep a steady radius, and be about as wide as tall.
+
+    `circling` holds while that stays true (and RELEASE seconds after), for
+    anything that lasts as long as the gesture. `started` fires once as it
+    begins, at most every COOLDOWN seconds, for anything that should happen
+    once per gesture.
+    """
+
+    WINDOW = 1.6  # Seconds of path looked at.
+    MIN_TURNS = 1.25  # Full turns in that window: at least ~0.8 a second.
+    # Measured on the Kitchen sessions: real circles turned one way all the
+    # time with their radius steady to 10%; conducting, real or simulated,
+    # turned one way at most 82% of the time (or lay flat), and its radius
+    # varied by 43% or more. These sit between, with room both sides.
+    MIN_ONE_WAY = 0.92  # Share of the path's steps turning the same way.
+    MIN_ROUND = 0.45  # Narrowest-to-widest spread: a flat line is not a circle.
+    RADIUS = (0.06, 0.6)  # Metres.
+    MAX_WOBBLE = 0.35  # Spread of the radius, as a share of it.
+    RELEASE = 0.6
+    COOLDOWN = 8.0
+    EVERY = 1 / 30  # Seconds between checks; the path changes slowly.
+
+    def __init__(self) -> None:
+        self._path: deque[tuple[float, np.ndarray]] = deque()
+        self._checked = -1e9
+        self._last_seen = -1e9
+        self._last_start = -1e9
+        self.circling = False
+        self.turns = 0.0  # Turns in the window at the last check, signed.
+
+    def reset(self) -> None:
+        self._path.clear()
+        self.circling = False
+        self.turns = 0.0
+
+    def update(self, t: float, tip: np.ndarray) -> bool:
+        path = self._path
+        path.append((t, tip.copy()))
+        while path and t - path[0][0] > self.WINDOW:
+            path.popleft()
+        started = False
+        if t - self._checked >= self.EVERY:
+            self._checked = t
+            if self._is_circle():
+                if not self.circling and t - self._last_start > self.COOLDOWN:
+                    self._last_start = t
+                    started = True
+                self.circling = True
+                self._last_seen = t
+        if self.circling and t - self._last_seen > self.RELEASE:
+            self.circling = False
+        return started
+
+    def _is_circle(self) -> bool:
+        if len(self._path) < 20 or self._path[-1][0] - self._path[0][0] < 0.8 * self.WINDOW:
+            self.turns = 0.0
+            return False
+        points = np.array([p for _, p in self._path])
+        centred = points - points.mean(axis=0)
+        # The plane it is drawn in: the two directions it spreads most along.
+        values, vectors = np.linalg.eigh(centred.T @ centred / len(centred))
+        wide, tall = math.sqrt(max(values[2], 0.0)), math.sqrt(max(values[1], 0.0))
+        if wide <= 0 or tall / wide < self.MIN_ROUND:
+            self.turns = 0.0
+            return False
+        flat = centred @ vectors[:, [2, 1]]
+        radius = np.hypot(flat[:, 0], flat[:, 1])
+        mean = float(radius.mean())
+        if not (self.RADIUS[0] <= mean <= self.RADIUS[1]) or float(radius.std()) > self.MAX_WOBBLE * mean:
+            self.turns = 0.0
+            return False
+        steps = np.diff(np.unwrap(np.arctan2(flat[:, 1], flat[:, 0])))
+        self.turns = float(steps.sum() / (2 * math.pi))
+        moving = steps[np.abs(steps) > 1e-4]
+        one_way = float(max(np.mean(moving > 0), np.mean(moving < 0))) if len(moving) else 0.0
+        return abs(self.turns) >= self.MIN_TURNS and one_way >= self.MIN_ONE_WAY
+
+
 @dataclass(slots=True)
 class Calibration:
     """Where the conductor stands and which way they face."""
@@ -233,6 +319,8 @@ class WandFeatures:
     confidence: float = 0.0
     beat: Beat | None = None
     flourish: bool = False  # Fired by a deliberate burst of fast up-down shakes.
+    circling: bool = False  # The wand is tracing circles, for as long as it does.
+    circle: bool = False  # Fired once as circling begins (at most every 8 s).
 
 
 def _ease(current: float, target: float, dt: float, tau: float) -> float:
@@ -256,6 +344,7 @@ class GestureAnalyzer:
         self.calibration = Calibration()
         self.detector = BeatDetector(meter=meter)
         self.flourish_detector = FlourishDetector()
+        self.circle_detector = CircleDetector()
         self.tip_filter = OneEuroFilter()
         self.butt_filter = OneEuroFilter()
         self._t: float | None = None
@@ -273,6 +362,7 @@ class GestureAnalyzer:
     def reset(self) -> None:
         self.detector.reset()
         self.flourish_detector.reset()
+        self.circle_detector.reset()
         self.tip_filter.reset()
         self.butt_filter.reset()
         self._t = None
@@ -297,6 +387,7 @@ class GestureAnalyzer:
 
         beat = None
         flourish = False
+        circle = self.circle_detector.update(pose.t, tip)
         if self._previous_tip is not None and dt > 0:
             velocity = (tip - self._previous_tip) / dt
             self._velocity = velocity
@@ -351,6 +442,8 @@ class GestureAnalyzer:
             confidence=self.detector.confidence,
             beat=beat,
             flourish=flourish,
+            circling=self.circle_detector.circling,
+            circle=circle,
         )
 
 

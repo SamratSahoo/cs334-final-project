@@ -72,6 +72,20 @@ DEAD_ZONE = 0.22  # Fraction of the conducting space that commands nothing.
 FLOURISH_SECONDS = 1.8  # How long each drone twirls when a flourish fires.
 FLOURISH_STAGGER = 0.3  # Seconds between drones, so the twirl ripples across.
 FLOURISH_YAW = 0.9
+# Backflips, when the conductor draws circles. A flip drops the drone and
+# carries it back, so each needs height, charge and clear air behind it.
+FLIP_MIN_HEIGHT = 0.9  # Metres up before it may flip.
+FLIP_CLIMB_TO = 1.1  # A drone a little lower climbs to here first...
+FLIP_CLIMB_SECONDS = 3.0  # ...for this long at most.
+# Below this the drone's own firmware seems to refuse flips (one at 46% did
+# nothing). The dashboard tries anyway and says so; it costs only a moment.
+FLIP_LOW_BATTERY = 50
+FLIP_TRAVEL = 0.4  # Metres back it may land from where it started.
+FLIP_CLEARANCE = 0.6  # Metres from that landing spot to any other drone...
+FLIP_CONDUCTOR = 1.0  # ...and to the conductor's wand.
+FLIP_SECONDS = 1.6  # A flip from start to steady again: no steering meanwhile.
+FLIP_STAGGER = 0.5  # Seconds between drones, so they go one after another.
+FLIP_COOLDOWN = 8.0
 
 LOW_BATTERY = 20  # Percent. Takeoff is refused below this.
 SEND_HZ = 20.0
@@ -146,6 +160,8 @@ HOLD_STILL_WAIT = 4.0  # Seconds to wait for that before testing anyway.
 HOLD_RETEST = 0.35  # Metres off, and...
 HOLD_RETEST_SPEED = 0.1  # ...still going away this fast (m/s).
 HOLD_RETRIES = 2  # Tests again this many times before giving up the hold.
+HOLD_GRACE = 2.0  # Seconds a new hold has to brake before it is judged.
+HOLD_AWAY_SECONDS = 0.6  # Going away this long, past HOLD_RETEST, is proof.
 HOLD_GIVE_UP = 0.6  # Metres off its spot while holding: the heading is wrong; stop pulling.
 LOST_HOVER_SECONDS = 0.4
 LOST_LAND_SECONDS = 2.5
@@ -328,6 +344,8 @@ class DroneLink(Protocol):
 
     def identify(self) -> None: ...
 
+    def flip(self) -> None: ...
+
     def status(self) -> dict: ...
 
     def close(self) -> None: ...
@@ -352,6 +370,7 @@ class SimulatedDrone:
         self.heading = 0.0  # Facing +z, the way the conductor faces.
         self.state = "ready"
         self.battery = 100
+        self._flip_left = 0.0
         # Tests set these to rehearse a drone whose stick works the other way.
         self.roll_sign = 1.0
         self.throttle_sign = 1.0
@@ -366,6 +385,19 @@ class SimulatedDrone:
             self.y = max(0.0, self.y - 0.5 * dt)
             if self.y == 0.0:
                 self.state = "ready"
+            return
+        if self.state == "flip":
+            # Over and back: it dips, then climbs back, carried backwards.
+            whole = 1.0
+            done = whole - self._flip_left
+            step = min(dt, self._flip_left)
+            self._flip_left -= step
+            self.y += -0.3 * math.pi / whole * math.sin(2 * math.pi * done / whole) * step
+            back = 0.35 / whole * step
+            self.x -= math.sin(self.heading) * back
+            self.z -= math.cos(self.heading) * back
+            if self._flip_left <= 0.0:
+                self.state = "flight"
             return
         if self.state != "flight":
             return
@@ -394,6 +426,11 @@ class SimulatedDrone:
 
     def identify(self) -> None:
         pass
+
+    def flip(self) -> None:
+        if self.state == "flight":
+            self.state = "flip"
+            self._flip_left = 1.0
 
     def status(self) -> dict:
         return {
@@ -528,6 +565,9 @@ class UsbDrone:
     def identify(self) -> None:
         self._request("identify")
 
+    def flip(self) -> None:
+        self._request("flip")
+
     def close(self) -> None:
         """Land if flying, then let go of the port. Does not wait."""
         self._request("land")
@@ -650,6 +690,15 @@ class UsbDrone:
                 drone.sendTakeOff()
                 time.sleep(0.02)
             self._quiet_until = now + TAKEOFF_QUIET_SECONDS
+        if "flip" in requests and self.state == "flight":
+            load_library()  # Imported here, on this thread, the safe way; see load_library.
+            from codrone_edu.system import FlightEvent
+            drone.sendControl(0, 0, 0, 0)
+            for _ in range(3):  # Volatile radio, as for takeoff.
+                drone.sendFlip(FlightEvent.FlipRear)
+                time.sleep(0.02)
+            # Leave it to its flip: sticks sent mid-flip would fight it.
+            self._quiet_until = now + FLIP_SECONDS
         if "identify" in requests:
             drone.drone_buzzer(880, 300)
 
@@ -729,6 +778,7 @@ class DroneUnit:
         self.gate = StickGate()
         self.twirl_from = math.inf
         self.twirl_until = -math.inf
+        self.flip_until = -math.inf  # Mid-backflip until then: hands off.
         self.sent = (0, 0, 0, 0)  # The powers last sent, as the drone got them.
 
     def send(self, powers: tuple[int, int, int, int], dt: float) -> None:
@@ -765,6 +815,14 @@ class DroneFleet:
         self._takeoffs: list[tuple[float, int]] = []
         self._last_launch = -math.inf
         self._scene_version = -1
+        self._flips: list[tuple[float, int]] = []
+        self._flip_climb: dict[int, float] = {}  # Drone -> until when it climbs to flip height.
+        self._test_height: dict[int, float] = {}  # Height held through each heading test.
+        self._slide: dict[int, list] = {}  # Velocities over the step before a nudge.
+        self._hold_started: dict[int, float] = {}
+        self._away_since: dict[int, float] = {}
+        self._last_flip = -math.inf
+        self._conductor: np.ndarray | None = None
         self._last_now = 0.0
         self._sim_last: dict[int, tuple[float, np.ndarray]] = {}
         self.auto_fly = bool(settings.drone_auto_fly)
@@ -1038,6 +1096,91 @@ class DroneFleet:
     def release(self) -> None:
         self.stopped = False
 
+    def backflip(self, now: float, conductor: np.ndarray | None = None) -> list[str]:
+        """Backflips, one drone after another, for the conductor's circles.
+
+        Only in Height mode, where each drone's heading is known from its test
+        (so which way is back), and only for drones with clear air behind
+        them. One a little below flip height climbs to it first. Returns the
+        names of those that will flip; why the others will not is in the
+        message.
+        """
+        if self.mode != "wand" or self.stopped or not self._height_mode or now - self._last_flip < FLIP_COOLDOWN:
+            return []
+        chosen, reasons = [], []
+        when = now
+        for unit in self.units:
+            name = COLORS[unit.index]["name"]
+            why = self._why_not_flip(unit, now, conductor, climbing=True)
+            if why is None:
+                self._flips.append((when, unit.index))
+                self._flip_climb[unit.index] = now + FLIP_CLIMB_SECONDS
+                when += FLIP_STAGGER
+                chosen.append(name)
+                battery = unit.link.status().get("battery")
+                if battery is not None and battery < FLIP_LOW_BATTERY:
+                    reasons.append(f"{name}'s battery is {battery}%, so it may refuse")
+            elif unit.link.status().get("state") in FLYING_STATES:
+                reasons.append(f"{name}: {why}")
+        if chosen or reasons:
+            self._last_flip = now if chosen else self._last_flip
+            head = f"Circles: backflip{'s' if len(chosen) > 1 else ''} for {', '.join(chosen)}" if chosen else "Circles, but no backflips"
+            self.message = head + ("; " + "; ".join(reasons) if reasons else "")
+        return chosen
+
+    def _why_not_flip(self, unit: DroneUnit, now: float, conductor: np.ndarray | None,
+                      climbing: bool = False) -> str | None:
+        """Why this drone may not flip now, or None if it may. With climbing, a
+        drone that is merely a little low counts, since it will climb first."""
+        status = unit.link.status()
+        hold = self._holds.get(unit.index)
+        fix = self.fix(unit, now)
+        if status.get("state") != "flight":
+            return "not in steady flight"
+        if hold is None or hold.phase != "flying" or hold.heading is None:
+            return "its heading is not known yet, so which way is back is not either"
+        if fix is None or fix.pos is None or fix.age > LOST_HOVER_SECONDS:
+            return "the mocap cannot see it"
+        lowest = FLIP_MIN_HEIGHT - (FLIP_CLIMB_TO - FLIP_MIN_HEIGHT + 0.5 if climbing else 0.0)
+        if float(fix.pos[1]) < lowest:
+            return f"only {fix.pos[1]:.2f} m up (it needs {FLIP_MIN_HEIGHT:.1f} m)"
+        lands = fix.pos - forward_of(hold.heading) * FLIP_TRAVEL
+        for other in self.units:
+            if other is unit:
+                continue
+            o = self.fix(other, now)
+            if o is not None and o.pos is not None and other.link.status().get("state") in FLYING_STATES:
+                if np.hypot(*(o.pos - lands)[[0, 2]]) < FLIP_CLEARANCE or np.hypot(*(o.pos - fix.pos)[[0, 2]]) < FLIP_CLEARANCE:
+                    return f"{COLORS[other.index]['name']} is in the way behind it"
+        gita = self.gita_place()
+        if gita is not None and np.hypot(*(gita[0] - lands)[[0, 2]]) < GITA_RADIUS:
+            return "Gita is behind it"
+        if conductor is not None and np.hypot(*(conductor - lands)[[0, 2]]) < FLIP_CONDUCTOR:
+            return "you are standing behind it"
+        return None
+
+    def _run_flips(self, now: float) -> None:
+        waiting = []
+        while self._flips and self._flips[0][0] <= now:
+            _, index = self._flips.pop(0)
+            unit = next((u for u in self.units if u.index == index), None)
+            if unit is None or self.stopped:
+                self._flip_climb.pop(index, None)
+                continue
+            # Checked again: things move between one drone's flip and the next.
+            why = self._why_not_flip(unit, now, self._conductor)
+            if why is None:
+                unit.link.flip()
+                unit.flip_until = now + FLIP_SECONDS
+                self._flip_climb.pop(index, None)
+                self._hold_i[unit.index] = np.zeros(2)
+            elif why.startswith("only") and now < self._flip_climb.get(index, -math.inf):
+                waiting.append((now + 0.1, index))  # Still climbing to flip height.
+            else:
+                self._flip_climb.pop(index, None)
+                self.message = f"No backflip for {COLORS[index]['name']}: {why}"
+        self._flips = sorted(self._flips + waiting)
+
     def flourish(self, now: float) -> bool:
         """Twirl each flying drone in turn. Only while following the wand."""
         if self.mode != "wand" or self.stopped:
@@ -1146,6 +1289,8 @@ class DroneFleet:
             if unit is not None and not self.stopped:
                 self._launch(unit)
         self._bind(now)
+        self._conductor = np.array(wand.tip) if wand.tracked else None
+        self._run_flips(now)
         self._auto(now, wand, music)
 
         if self.mode == "wand" and self._height_mode and not self.stopped:
@@ -1278,13 +1423,23 @@ class DroneFleet:
         for unit in self.units:
             sticks = Sticks()
             fix = fixes.get(unit.index)
-            if unit in flying and unit.index not in landing and unit.link.status().get("state") != "takeoff":
+            if unit.flip_until > now:
+                pass  # Mid-backflip: its own manoeuvre, sticks centred.
+            elif unit in flying and unit.index not in landing and unit.link.status().get("state") != "takeoff":
                 if fix is not None and fix.pos is not None:
                     if fix.age > LOST_HOVER_SECONDS:
                         sticks = Sticks()  # Lost in the mocap: hold still.
                     else:
-                        error = self._ride - float(fix.pos[1])
-                        throttle = HEIGHT_KP * error + HEIGHT_KD * (self._ride_rate - float(fix.vel[1]))
+                        target, rate = self._ride, self._ride_rate
+                        hold = self._holds.get(unit.index)
+                        if hold is not None and hold.phase == "identifying" and unit.index in self._test_height:
+                            # Steady through its heading test: a climb at full
+                            # throttle once swamped the nudges.
+                            target, rate = self._test_height[unit.index], 0.0
+                        elif self._flip_climb.get(unit.index, -math.inf) > now:
+                            target, rate = max(target, FLIP_CLIMB_TO), 0.0  # Up to flip height first.
+                        error = target - float(fix.pos[1])
+                        throttle = HEIGHT_KP * error + HEIGHT_KD * (rate - float(fix.vel[1]))
                         # Past a small error, push at least hard enough to get
                         # out of the drone's own dead band.
                         if abs(error) > HEIGHT_DEADBAND_ERROR:
@@ -1364,6 +1519,8 @@ class DroneFleet:
             hold.reset_id()
             hold.id_started = now
             hold.id_marks = []  # Where each nudge starts: forward's, then sideways'.
+            self._test_height[unit.index] = float(fix.pos[1])
+            self._slide[unit.index] = []
             self._ready_since.pop(unit.index, None)
             self._hold_far.pop((unit.index, "far-pitch"), None)
             self._hold_far.pop((unit.index, "far-roll"), None)
@@ -1371,6 +1528,10 @@ class DroneFleet:
             return None
         push = HOLD_TEST_STICK * (1.6 if hold.id_tries else 1.0)
         step, length = HOLD_TEST_STEPS[hold.id_step]
+        if step == "settle":
+            # Its own slide, measured before any nudge. (Not in the coasts
+            # between: those are the last nudge still carrying it.)
+            self._slide.setdefault(unit.index, []).append(fix.vel[[0, 2]].copy())
         if now - hold.id_started >= length:
             hold.id_step += 1
             hold.id_started = now
@@ -1378,8 +1539,10 @@ class DroneFleet:
                 return self._finish_heading_test(unit, hold, fix)
             step, _ = HOLD_TEST_STEPS[hold.id_step]
             if step in ("pitch+", "roll+"):
-                # Where this nudge starts from, and any slide already under way.
-                hold.id_marks.append((fix.pos.copy(), fix.vel[[0, 2]].copy(), now))
+                # Where this nudge starts from, and the slide it already had,
+                # averaged over the first pause (one moment's speed is noisy).
+                seen = self._slide.get(unit.index) or [fix.vel[[0, 2]]]
+                hold.id_marks.append((fix.pos.copy(), np.mean(seen, axis=0), now))
         # The farthest it gets from where each nudge started, less the slide it
         # already had, which would have carried it on anyway.
         if hold.id_marks and step != "settle":
@@ -1407,11 +1570,6 @@ class DroneFleet:
         else:
             forward, sideways = far_pitch, far_roll
             if min(np.hypot(*forward), np.hypot(*sideways)) < HOLD_TEST_MIN_MOVE:
-                if not hold.id_tries:
-                    hold.id_tries = 1
-                    hold.phase = "waiting"  # Again, a little firmer.
-                    hold.status = "Heading test: barely moved, trying a firmer nudge"
-                    return 0.0, 0.0
                 failed = "it barely moved during the heading test"
             else:
                 heading = math.atan2(forward[0], forward[1])
@@ -1426,8 +1584,16 @@ class DroneFleet:
                     hold.phase = "flying"
                     hold.note = "roll stick reversed on this drone, corrected" if along < 0 else ""
                     self._hold_i[unit.index] = np.zeros(2)
+                    self._hold_started[unit.index] = self._last_now
+                    self._away_since.pop(unit.index, None)
                     hold.status = "Holding its spot" + (f"; {hold.note}" if hold.note else "")
                     return 0.0, 0.0
+        if hold.id_tries < HOLD_RETRIES:
+            # Again, a little firmer: a slide or a gust can spoil one test.
+            hold.id_tries += 1
+            hold.phase = "waiting"
+            hold.status = f"Heading test again, firmer ({failed})"
+            return 0.0, 0.0
         hold.phase = "nohold"
         hold.status = f"No position hold: {failed}"
         self.message = f"{name} may drift: {failed}"
@@ -1444,7 +1610,16 @@ class DroneFleet:
         # Speed away from its spot: pulled back on a right heading, this is
         # soon negative; going on away means the heading is wrong.
         away = -float(np.dot(fix.vel[[0, 2]], off)) / max(distance, 1e-6)
-        if distance > HOLD_GIVE_UP or (distance > HOLD_RETEST and away > HOLD_RETEST_SPEED):
+        # Judged only once the hold has had time to brake whatever slide it
+        # took over, and only if it keeps going away: a moment is not proof.
+        if distance > HOLD_RETEST and away > HOLD_RETEST_SPEED:
+            self._away_since.setdefault(unit.index, now)
+        else:
+            self._away_since.pop(unit.index, None)
+        settled = now - self._hold_started.get(unit.index, now) > HOLD_GRACE
+        going = now - self._away_since.get(unit.index, now) > HOLD_AWAY_SECONDS
+        # Far off counts only if it is not already on its way back.
+        if settled and ((distance > HOLD_GIVE_UP and away > 0.0) or going):
             self._hold_i[unit.index] = np.zeros(2)
             if self._retests.get(unit.index, 0) < HOLD_RETRIES:
                 self._retests[unit.index] = self._retests.get(unit.index, 0) + 1
@@ -1524,6 +1699,9 @@ class DroneFleet:
         landing: set[int] = set()
         for unit in flying:
             fix = fixes.get(unit.index)
+            # Its markers spin through a flip, so it may vanish for a moment.
+            if unit.flip_until + 1.0 > now:
+                continue
             if fix is not None and fix.age > LOST_LAND_SECONDS and unit.link.kind == "usb":
                 landing.add(unit.index)
                 self.land(unit.index, by_hand=False)

@@ -7,6 +7,7 @@ export interface Tick {
   t: number;
   estop: boolean;
   flourish: boolean;
+  circling: boolean; // The wand is tracing circles: backflips, and the music dresses up.
   mocap: {
     source: "sim" | "natnet" | "relay" | "replay";
     fps: number;

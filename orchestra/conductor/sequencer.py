@@ -85,6 +85,9 @@ IDLE_LOUDNESS = 0.55
 # Rhythmic cells, one beat each, as the sixteenths that sound. The theme is
 # built from these, so its rhythm is simple enough to recognise when it returns.
 CELLS = ((0,), (0, 2), (0, 3), (0, 2, 3), (0, 1, 2), (2,), (0, 1, 2, 3))
+# Octaves of retuning allowed where a part means a different octave (a run,
+# a ripple, a line doubled up); everything else keeps to half an octave.
+OCTAVE_REACH = 1.5
 
 
 def euclid(pulses: int, steps: int, rotate: int = 0) -> list[bool]:
@@ -150,6 +153,11 @@ class Sequencer:
         self._rose = False  # The level went up at this bar: mark it with a crash.
         self._textures: dict[str, float] = {}
         self._voices: dict[str, Sample | None] = {}
+        self.fancy = False  # Set while the conductor draws circles: the music dresses up.
+        self._was_fancy = False
+        self._run: list[int] = []  # A rising run under way, as degrees still to play.
+        self._crash = False  # Mark the end of a fancy passage on the next downbeat.
+        self._last_degree = 0  # The melody's last note, for its grace notes.
         self._theme: dict[int, int] = {}  # Step in the two-bar theme -> degree above the chord root.
         self._answer: dict[int, int] = {}
         self.new_piece()
@@ -333,6 +341,8 @@ class Sequencer:
     def _on_bar(self, music: Music) -> None:
         """What may change only on a bar line: the layers and the register."""
         self._rose = False
+        if self.fancy and self._level_target < 3:
+            self._level_target = 3  # Circles fill the band out, at the least.
         if self._level_target > self.level:
             self.level += 1
             self._rose = self.level >= 2
@@ -387,6 +397,12 @@ class Sequencer:
         if bar != self._bar:
             self._bar = bar
             self._on_bar(music)
+        if self.fancy and not self._was_fancy:
+            # Into the circles: a rising run, an octave and a bit, a sixteenth a note.
+            self._run = list(range(0, len(SCALES[self.harmony]) + 2))
+        elif self._was_fancy and not self.fancy:
+            self._crash = True
+        self._was_fancy = self.fancy
         level = self.level
         drones_level, gita_level = section_levels(self._balance)
         root, chord = self._chord(bar)
@@ -410,8 +426,8 @@ class Sequencer:
                 notes.append(Note(sample.id, sample.section, voice, at, final_gain, rate,
                                   PAN.get(kind, 0.0) if pan is None else pan, length, attack, WET.get(kind, 0.1)))
 
-        def pitched(sample: Sample | None, degree: int, octave: int) -> float:
-            return tuning_rate(sample, self._harmony_note(degree, octave)) if sample else 1.0
+        def pitched(sample: Sample | None, degree: int, octave: int, reach: float = 0.5) -> float:
+            return tuning_rate(sample, self._harmony_note(degree, octave), reach) if sample else 1.0
 
         # Pads: the chord, every bar, at every level. Swelling slowly when the
         # music is calm, more quickly as it builds.
@@ -498,6 +514,7 @@ class Sequencer:
             found = self._melody_degree(bar, bar_step)
             if found is not None and (level >= 2 or on_beat):
                 degree, closes = found
+                self._last_degree = degree
                 lead = self._instrument("lead", "drones", "lead", "tone")
                 if lead is not None:
                     midi = self._note_number(root + degree, 1 + self._octave)
@@ -508,7 +525,40 @@ class Sequencer:
                     add(lead, "melody", kind, 0.6, tuning_rate(lead, midi), length, 0.03 if kind == "lead" else 0.0)
                     if level >= 4:
                         double = self._instrument("double", "drones", "pluck", "tone")
-                        add(double, "melody", "pluck", 0.3, tuning_rate(double, midi + 12), tone_length * 0.8)
+                        add(double, "melody", "pluck", 0.3, tuning_rate(double, midi + 12, OCTAVE_REACH),
+                            tone_length * 0.8)
+
+        # Circles: the music dresses up while they last.
+        bell_pool = self.bank.by_instrument("drones", "bell") or self.bank.by_instrument("drones", "pluck")
+        sparkle = self._instrument("sparkle", "drones", "bell" if self.bank.by_instrument("drones", "bell") else "pluck",
+                                   "tone") if bell_pool else None
+        if self._run and sparkle is not None:
+            degree = self._run.pop(0)
+            add(sparkle, "melody", "arp", 0.3, pitched(sparkle, root + degree, 1, OCTAVE_REACH), step_length * 2.0,
+                pan=-0.6 + 1.2 * degree / 9)
+        elif self.fancy and sparkle is not None:
+            # Sixteenth-note ripples up and down two octaves of the chord,
+            # left and right in turn.
+            ripple = (0, 1, 2, 3, 4, 5, 4, 3, 2, 1)
+            k = ripple[self.step % len(ripple)]
+            degree = chord[k % 3] + len(SCALES[self.harmony]) * (k // 3)
+            add(sparkle, "melody", "arp", 0.2 if on_beat else 0.15, pitched(sparkle, degree, 1, OCTAVE_REACH),
+                step_length * 2.5, pan=0.55 if self.step % 2 else -0.55)
+        if self.fancy and downbeat:
+            pad = self._instrument("pad", "drones", "pad", "tone")
+            for k, degree in enumerate(chord):  # The pads doubled an octave up: a shimmer.
+                add(pad, "texture", "pad", 0.14, pitched(pad, degree, 2, OCTAVE_REACH), bar_length, 0.3,
+                    pan=0.45 - 0.45 * k)
+        if self.fancy and level >= 1 and bar_step % 2 == 1 and self._melody_degree(bar, bar_step) is None:
+            # Grace notes between the theme's own: the note above the last one.
+            lead = self._instrument("lead", "drones", "lead", "tone")
+            if lead is not None:
+                midi = self._note_number(root + self._last_degree + 1, 1 + self._octave)
+                midi = self._melody_note(midi, chord, False, False)
+                add(lead, "melody", "lead", 0.28, tuning_rate(lead, midi), step_length * 0.9)
+        if self._crash and downbeat:
+            self._crash = False
+            add(self._instrument("openhat", "drones", "openhat", "hit"), "rhythm", "openhat", 0.5)
 
         # Beds: the drones' air and Gita's motor, under the calmer layers.
         if downbeat and level <= 2:

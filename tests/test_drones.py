@@ -11,7 +11,7 @@ from orchestra.conductor.gesture import WandFeatures
 from orchestra.conductor.score import Music
 from orchestra.config import Settings
 from orchestra.robots import drones as drones_module
-from orchestra.robots.formation import Fix
+from orchestra.robots.formation import Fix, forward_of
 from orchestra.robots.drones import (
     SIM_ROW_Z,
     COMMAND_TIMEOUT,
@@ -298,6 +298,9 @@ class FakeDrone:
     def drone_buzzer(self, note, duration):
         self.calls.append(("buzz", note))
 
+    def sendFlip(self, mode):
+        self.calls.append(("flip", mode.name))
+
     def names(self):
         return [c[0] for c in self.calls]
 
@@ -311,6 +314,7 @@ def fake_library(monkeypatch):
     system = types.ModuleType("codrone_edu.system")
     drone.Drone = FakeDrone
     system.ModeFlight = FakeModeFlight
+    system.FlightEvent = Enum("FlightEvent", {"FlipRear": 0x15, "FlipFront": 0x14})
     monkeypatch.setitem(sys.modules, "codrone_edu", package)
     monkeypatch.setitem(sys.modules, "codrone_edu.drone", drone)
     monkeypatch.setitem(sys.modules, "codrone_edu.system", system)
@@ -1103,3 +1107,131 @@ def test_a_drone_moving_away_while_held_gets_its_heading_checked_again():
     assert hold.phase == "flying"
     assert abs(math.remainder(hold.heading - 0.4, 2 * math.pi)) < math.radians(20)
     assert math.hypot(link.x - home[0], link.z - home[1]) < 0.08
+
+
+
+# Circles: backflips.
+
+
+def flying_height_fleet(count=3, band=(1.1, 1.5)):
+    fleet = still_height_fleet(count)
+    fleet.set_height_range(*band)
+    fleet.takeoff()
+    t = conduct(fleet, 16.0)  # Up, tested, and holding.
+    assert all(fleet._holds[u.index].phase == "flying" for u in fleet.units)
+    return fleet, t
+
+
+def fly_still(fleet, t, seconds, each=None):
+    dt = 0.01
+    for k in range(int(seconds / dt)):
+        t += dt
+        if each:
+            each(t)
+        fleet.update(dt, t, WandFeatures(t=t, tracked=True, tip=(0.0, 1.3, -1.5)), music_at(t))
+    return t
+
+
+def test_circles_backflip_the_drones_one_after_another_and_they_come_home():
+    fleet, t = flying_height_fleet()
+    homes = {u.index: fleet._holds[u.index].home.copy() for u in fleet.units}
+    names = fleet.backflip(t, np.array((0.0, 1.3, -1.5)))
+    assert names == ["Red", "Blue", "Orange"]
+    began = {}
+    start = t
+    t = fly_still(fleet, t, 7.0, each=lambda now: [began.setdefault(u.index, now) for u in fleet.units if u.link.state == "flip"])
+    assert sorted(began) == [0, 1, 2]
+    order = [began[i] for i in range(3)]
+    assert all(b - a >= 0.45 for a, b in zip(order, order[1:]))  # One after another.
+    for u in fleet.units:
+        assert u.link.state == "flight"
+        assert math.hypot(u.link.x - homes[u.index][0], u.link.z - homes[u.index][2]) < 0.1  # Back over its spot.
+    assert t - start < 8.0 and fleet.backflip(t, None) == []  # Not again straight away.
+
+
+def test_a_drone_below_flip_height_climbs_first_then_flips():
+    """Regression: Blue, at 0.84 m, was simply left out."""
+    fleet, t = flying_height_fleet(count=1, band=(0.5, 0.7))
+    link = fleet.units[0].link
+    assert link.y < 0.9
+    assert fleet.backflip(t, None) == ["Red"]
+    flipped_at = []
+    t = fly_still(fleet, t, 6.0, each=lambda now: flipped_at.append(link.y) if link.state == "flip" and not flipped_at else None)
+    assert flipped_at and flipped_at[0] >= 0.9  # It climbed to flip height, then flipped.
+    assert link.y < 0.8  # And went back down to the band afterwards.
+
+
+def test_no_backflip_without_a_known_heading_and_the_page_says_why():
+    fleet, t = flying_height_fleet(count=1)
+    fleet._holds[0].phase, fleet._holds[0].heading = "nohold", None
+    assert fleet.backflip(t, None) == []
+    assert "heading is not known" in fleet.message
+
+
+def test_no_backflip_into_a_neighbour_or_the_conductor():
+    fleet, t = flying_height_fleet(count=2)
+    a, b = fleet.units
+    # Put Blue where Red would land: Red flips back, along -forward.
+    heading = fleet._holds[0].heading
+    b.link.x, b.link.z = a.link.x - 0.4 * math.sin(heading), a.link.z - 0.4 * math.cos(heading)
+    assert "Red" not in fleet.backflip(t, None)
+    fleet, t = flying_height_fleet(count=1)
+    behind = np.array((fleet.units[0].link.x, 1.3, fleet.units[0].link.z)) - 0.4 * forward_of(fleet._holds[0].heading)
+    assert fleet.backflip(t, behind) == []
+
+
+def test_the_real_link_sends_a_backflip_and_leaves_the_drone_alone_through_it(fake_library):
+    link = UsbDrone("/dev/a", 0)
+    try:
+        wait_for(lambda: link.state == "ready")
+        link.takeoff()
+        wait_for(lambda: link.state == "flight")
+        link.send((0, 0, 0, 30), 0.05)
+        drone = fake_library.instances[-1]
+        link.flip()
+        wait_for(lambda: "flip" in drone.names())
+        assert ("flip", "FlipRear") in drone.calls
+        flipped = len(drone.calls)
+        time.sleep(0.3)
+        assert not [c for c in drone.calls[flipped:] if c[0] == "control" and c[1] != (0, 0, 0, 0)]
+    finally:
+        link.close()
+        link.join(2)
+
+
+def test_a_low_battery_still_tries_its_flip_and_the_page_warns(fake_library):
+    """The drone itself may refuse below 50%; the dashboard leaves that to it."""
+    fake_library.battery = 46
+    link = UsbDrone("/dev/a", 0)
+    try:
+        wait_for(lambda: link.state == "ready")
+        link.takeoff()
+        wait_for(lambda: link.state == "flight")
+        link.flip()
+        wait_for(lambda: "flip" in fake_library.instances[-1].names())
+    finally:
+        link.close()
+        link.join(2)
+    fleet, t = flying_height_fleet(count=1)
+    fleet.units[0].link.battery = 46
+    assert fleet.backflip(t, None) == ["Red"]
+    assert "46%" in fleet.message and "may refuse" in fleet.message
+
+
+@pytest.mark.parametrize("heading", [0.0, -2.0])
+def test_a_heading_test_while_sliding_and_chasing_the_wand_still_works(heading):
+    """Regression: Red slid 0.15 m/s for its whole test while climbing at full
+    throttle after the wand, failed it, and never held its spot."""
+    fleet, link, home = coasting_fleet(heading=heading)
+    fleet.set_height_range(0.4, 1.7)
+    fleet.takeoff()
+    dt, t = 0.01, 0.0
+    for k in range(int(18.0 / dt)):
+        t += dt
+        if link.state == "flight" and t < 10.0:
+            link.vx += 0.15 * dt / link.LAG  # A slide that does not settle in time.
+        tip = 1.3 + 0.35 * math.sin(2 * math.pi * 0.5 * t)  # The wand sweeping meanwhile.
+        fleet.update(dt, t, WandFeatures(t=t, tracked=True, tip=(0.0, tip, -1.5)), music_at(t))
+    hold = fleet._holds[0]
+    assert hold.phase == "flying", hold.status
+    assert abs(math.remainder(hold.heading - heading, 2 * math.pi)) < math.radians(15)

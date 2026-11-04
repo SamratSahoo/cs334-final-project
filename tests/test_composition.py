@@ -6,7 +6,7 @@ import soundfile as sf
 
 from orchestra.conductor.gesture import Beat
 from orchestra.conductor.score import Music
-from orchestra.conductor.sequencer import ROOTS, SCALES, Sequencer, euclid
+from orchestra.conductor.sequencer import PAN, ROOTS, SCALES, Sequencer, euclid
 from orchestra.conductor.sounds import (
     SoundBank,
     classify,
@@ -346,3 +346,24 @@ def test_pads_play_the_chords_of_the_key(kit):
             chords.setdefault(bar, set()).add(pitch)
     a, c, d, e, f, g, b = 9, 0, 2, 4, 5, 7, 11
     assert [chords[k] for k in range(4)] == [{a, c, e}, {f, a, c}, {c, e, g}, {g, b, d}]  # Am F C G.
+
+
+def test_circles_dress_the_music_up_with_a_run_a_sparkle_and_a_crash(kit):
+    sequencer = Sequencer(kit, seed=1)
+    sequencer.scale = "minor"
+    music = playing(bpm=100, dynamics=0.5, density=0.3)
+    plain = render(sequencer, music, 4.8)
+    sequencer.fancy = True
+    fancy = render(sequencer, music, 4.8, start=104.8)
+    assert sequencer.level >= 3  # Circles fill the band out.
+    sequencer.fancy = False
+    after = render(sequencer, music, 4.8, start=109.6)
+    bells = lambda notes: [n for n in notes if "bell" in n.sample]
+    assert len(bells(fancy)) > 2.5 * len(bells(plain))
+    assert {n.pan for n in bells(fancy)} >= {0.55, -0.55}  # Rippling left and right.
+    # It opens on a rising run: the run's notes sweep across the stereo field
+    # (the arpeggio sits at its own place, the ripple at either side).
+    run = sorted((n for n in bells(fancy) if abs(n.pan) != 0.55 and n.pan != PAN["arp"]), key=lambda n: n.at)
+    assert len(run) >= 8
+    assert [n.rate for n in run] == sorted(n.rate for n in run)
+    assert any("openhat" in n.sample for n in after[:40])  # And closes on a crash.

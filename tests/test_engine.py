@@ -228,3 +228,23 @@ def test_the_wand_ends_are_put_right_from_how_it_moves(engine):
     assert engine.tracker.last is not None
     assert engine.tracker.last.tip[1] < engine.tracker.last.butt[1]  # The low, swinging end is the tip.
     assert any("Swapped" in n for n in engine.notices)
+
+
+def test_circles_reach_the_drones_and_the_music(engine, monkeypatch):
+    from orchestra.conductor.gesture import WandFeatures
+    from orchestra.mocap.natnet import Marker, MocapFrame
+
+    flips = []
+    monkeypatch.setattr(engine.drones, "backflip", lambda t, conductor: flips.append(t) or ["Red"])
+    circling = WandFeatures(t=1.0, tracked=True, tip=(0.0, 1.3, 0.5), circling=True, circle=True)
+    monkeypatch.setattr(engine.analyzer, "update", lambda pose: circling)
+    import numpy as np
+    from orchestra.mocap.wand import WandPose
+    pose = WandPose(t=1.0, tip=np.array((0.0, 1.3, 0.5)), butt=np.array((0.0, 1.2, 0.45)), visible=2)
+    monkeypatch.setattr(engine.tracker, "update", lambda t, markers: pose)
+    engine.frames.append(MocapFrame(number=1, markers=[Marker(1, 0.0, 1.3, 0.5)], received_at=1.0))
+    engine.tick(1.0)
+    assert flips == [1.0]
+    assert engine.sequencer.fancy
+    assert engine.snapshot(1.0)["circling"] is True
+    assert any("Backflip" in n for n in engine.notices)

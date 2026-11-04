@@ -32,6 +32,11 @@ function Banners() {
           ✨ Flourish — Gita spins, the drones twirl or pop up
         </div>
       )}
+      {state?.circling && !state.estop && (
+        <div className="banner flourish" role="status">
+          🌀 Circles — the drones backflip and the music dresses up
+        </div>
+      )}
       {notice && <div className="banner info">{notice}</div>}
     </div>
   );

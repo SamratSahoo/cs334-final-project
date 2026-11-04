@@ -246,3 +246,66 @@ def test_simulated_frames_flow_to_the_callback():
     conductor.stop()
     assert len(frames) > 3
     assert len(frames[0].markers) == 2
+
+
+# Circles.
+
+
+def trace(path, seconds, rate=120.0, noise=0.002, seed=0):
+    """Run a tip path through the circle detector, with marker-like jitter."""
+    from orchestra.conductor.gesture import CircleDetector
+
+    rng = np.random.default_rng(seed)
+    detector = CircleDetector()
+    starts, circling = [], 0
+    n = int(seconds * rate)
+    for i in range(n):
+        t = i / rate
+        if detector.update(t, np.array(path(t)) + rng.normal(0, noise, 3)):
+            starts.append(t)
+        circling += detector.circling
+    return starts, circling / n
+
+
+def circle(rev_per_s=1.5, radius=0.2, tilt=0.3):
+    # Like the recording: a vertical loop, turned a little from facing straight on.
+    def at(t):
+        a = 2 * math.pi * rev_per_s * t
+        return (0.5 + radius * math.cos(a) * math.cos(tilt), 1.25 + radius * math.sin(a),
+                2.25 + radius * math.cos(a) * math.sin(tilt))
+    return at
+
+
+@pytest.mark.parametrize("rev_per_s, radius", [(1.5, 0.2), (0.9, 0.3), (2.2, 0.1)])
+def test_circles_are_noticed_once_and_held_while_they_last(rev_per_s, radius):
+    starts, circling = trace(circle(rev_per_s, radius), 6.0)
+    assert len(starts) == 1 and starts[0] < 2.2  # Noticed within about two turns.
+    assert circling > 0.6
+
+
+def test_the_other_way_round_counts_too():
+    path = circle()
+    starts, _ = trace(lambda t: path(-t), 4.0)
+    assert len(starts) == 1
+
+
+def test_conducting_is_not_mistaken_for_circles():
+    for bpm in (60, 96, 144):
+        assert not any(f.circling or f.circle for f in perform(bpm, 20.0))
+
+
+def test_shakes_waves_and_figure_eights_are_not_circles():
+    shake = lambda t: (0.5, 1.25 + 0.2 * math.sin(2 * math.pi * 5 * t), 2.25)
+    wave = lambda t: (0.5 + 0.3 * math.sin(2 * math.pi * 1.5 * t), 1.25 + 0.03 * math.sin(2 * math.pi * 3 * t), 2.25)
+    eight = lambda t: (0.5 + 0.25 * math.sin(2 * math.pi * 0.8 * t), 1.25 + 0.15 * math.sin(4 * math.pi * 0.8 * t), 2.25)
+    for path in (shake, wave, eight):
+        starts, circling = trace(path, 6.0)
+        assert starts == [] and circling == 0.0
+
+
+def test_circling_again_soon_after_does_not_fire_again():
+    path = circle()
+    still = lambda t: path(0.0)
+    joined = lambda t: path(t) if t < 3.0 or t > 4.0 else still(t)
+    starts, _ = trace(joined, 7.0)
+    assert len(starts) == 1  # The second burst is inside the cooldown.
