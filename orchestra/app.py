@@ -184,6 +184,8 @@ class Hub:
             engine.emergency_stop()
         elif kind == "estop.clear":
             engine.clear_stop()
+        elif kind == "follow.set":  # The same switch a stab of the wand throws.
+            engine.set_follow_gita(bool(message["on"]))
         elif kind == "mocap.source":
             engine.set_mocap_source(
                 str(message["source"]), message.get("ip"), message.get("multicast")

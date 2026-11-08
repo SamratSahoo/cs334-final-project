@@ -32,7 +32,12 @@ function Banners() {
           ✨ Flourish — Gita spins, the drones twirl or pop up
         </div>
       )}
-      {state?.circling && !state.estop && (
+      {state?.followGita && !state.estop && (
+        <div className="banner flourish" role="status">
+          🗡️ Riding on Gita — drive Gita with the arrow keys (or W A S D) on this page; the drones ride on top. Stab again to switch back.
+        </div>
+      )}
+      {state?.circling && !state.estop && !state.followGita && (
         <div className="banner flourish" role="status">
           🌀 Circles — the drones backflip and the music dresses up
         </div>

@@ -141,7 +141,20 @@ class Recording:
         xyz = self.xyz
         markers = [Marker(id=self.ids[j], x=xyz[3 * j], y=xyz[3 * j + 1], z=xyz[3 * j + 2],
                           labeled=bool(self.labeled[j])) for j in range(a, b)]
-        return MocapFrame(number=self.numbers[i], markers=markers, received_at=received_at)
+        # Capture time from Motive's frame number, as live frames carry it:
+        # recordings keep only when each frame arrived, and Wi-Fi delivers in
+        # bursts, which read a normal movement as a leap (6 m/s and more).
+        captured = (self.numbers[i] - self.numbers[0]) / self.capture_rate
+        return MocapFrame(number=self.numbers[i], markers=markers, motive_timestamp=captured,
+                          received_at=received_at)
+
+    @property
+    def capture_rate(self) -> float:
+        """Motive frames per second, from the recording itself."""
+        n = len(self.times)
+        if n > 200 and self.times[n - 1] > 2.0:
+            return max(1.0, (self.numbers[n - 1] - self.numbers[0]) / self.times[n - 1])
+        return 100.0
 
     @property
     def duration(self) -> float:

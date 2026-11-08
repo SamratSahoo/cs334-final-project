@@ -125,8 +125,19 @@ function buildScene() {
   conductor.position.y = 0.01;
   scene.add(conductor);
 
+  // Where the wand points Gita to, on the floor.
+  const goal = new THREE.Mesh(
+    new THREE.RingGeometry(0.1, 0.15, 32),
+    new THREE.MeshBasicMaterial({ color: 0xf2b13a, side: THREE.DoubleSide }),
+  );
+  goal.rotation.x = -Math.PI / 2;
+  goal.position.y = 0.012;
+  goal.visible = false;
+  scene.add(goal);
+
   return {
     scene,
+    goal,
     wandLine,
     tip,
     butt,
@@ -386,6 +397,10 @@ function Stage3D() {
         mocap.markers.slice(0, MAX_MARKERS).forEach((marker, i) => positions.setXYZ(i, ...marker));
         positions.needsUpdate = true;
         cloud.setDrawRange(0, Math.min(mocap.markers.length, MAX_MARKERS));
+
+        const pointedTo = state.gita.goal;
+        parts.goal.visible = pointedTo !== null && state.gita.mode === "wand" && state.gita.style === "point";
+        if (pointedTo) parts.goal.position.set(pointedTo[0], 0.012, pointedTo[1]);
 
         const nowMs = performance.now();
         placeRobots(parts, state, Math.min(0.1, (nowMs - lastFrame) / 1000));

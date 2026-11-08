@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import itertools
 import logging
 import math
 import threading
@@ -37,7 +38,7 @@ from ..conductor.gesture import WandFeatures
 from ..conductor.score import Music
 from ..config import Settings
 from .control import FlightController
-from .formation import CRIT_SECONDS, D_CRIT, D_SAFE, GITA_RADIUS, Fix, Formation, Pilot, forward_of
+from .formation import CRIT_SECONDS, D_CRIT, D_SAFE, GITA_CLEARANCE, GITA_RADIUS, Fix, Formation, Pilot, forward_of
 
 log = logging.getLogger(__name__)
 
@@ -120,6 +121,15 @@ FLYING_STATES = ("takeoff", "flight", "flip", "reverse")
 # In wand mode, starting to conduct launches every landed drone, and a piece
 # that has gone quiet this long lands the ones it launched.
 AUTO_LAND_SECONDS = 8.0
+# A drone conducting would launch but cannot yet (too near Gita, say) is tried
+# again this often while the music plays, and takes off once it can. (It was
+# tried only as the music started: once refused, it stayed down however long
+# the conductor went on.)
+AUTO_RETRY_SECONDS = 1.0
+# How near Gita a drone may take off, centre to centre: closer than the 0.8 m
+# kept clear in flight, at the user's word (0.5-0.6 m is fine). A takeoff can
+# slide 20-50 cm before any stick reaches it, so watch the first ones.
+GITA_TAKEOFF_RADIUS = 0.5
 # What the wand does to the drones in the mocap formation:
 #   height  they hold their spots and ride at the wand tip's height
 #   dances  the tempo's dances (carousel, weave, helix), at the tip's height
@@ -140,6 +150,19 @@ HEIGHT_TAKEOFF_SPACING = 0.4  # Metres between drones to take off in Height mode
 HEIGHT_POWER = 0.6  # Throttle cap in Height mode; the power limit still caps the rest.
 # Holding each drone over its spot, and its height, is control.py's work: a
 # model of each drone, learnt as it flies, steers it from the mocap.
+# Following Gita (switched on and off by a stab of the wand). Each flying drone
+# rides a spot on a small ring above Gita, matched to the drones so their paths
+# in do not cross, high enough to be over Gita safely and each a little higher
+# than the last. It climbs to that height on the spot before moving in over
+# Gita, and when following ends it flies home at that height, coming down only
+# once it is clear of Gita.
+RIDE_SPOTS = {1: ((0.0, 0.0),), 2: ((-0.3, 0.0), (0.3, 0.0)),
+              3: tuple((0.35 * math.cos(a), 0.35 * math.sin(a)) for a in (math.pi / 2, math.pi * 7 / 6, math.pi * 11 / 6))}
+RIDE_STEP = 0.1  # Metres between the drones' heights above Gita.
+RIDE_CLIMBED = 0.1  # Within this of its riding height, a drone may move in over Gita.
+RIDE_HOME = 0.15  # Metres from its own spot that count as home again.
+GITA_SMOOTHING = 0.1  # Seconds: Gita's speed is smoothed over this before the drones match it...
+GITA_TURN_SMOOTHING = 0.25  # ...and its acceleration over this.
 LOST_HOVER_SECONDS = 0.4
 LOST_LAND_SECONDS = 2.5
 DANCE_FADE_BEATS = 8  # Open-loop dances grow in over this, spiralling out from the spot.
@@ -822,6 +845,15 @@ class DroneFleet:
         self._holds: dict[int, Pilot] = {}
         self._pilots: dict[int, FlightController] = {}
         self._id_height: dict[int, float] = {}  # Height held while it learns its sticks.
+        # Following Gita: each drone's leg ("rise", "ride" or "leave"; none at
+        # its own spot), where it rose from, and its spot and height rank on the ring.
+        self.following = False
+        self._legs: dict[int, str] = {}
+        self._rise_from: dict[int, np.ndarray] = {}
+        self._ride_spot: dict[int, np.ndarray] = {}
+        self._ride_rank: dict[int, int] = {}
+        self._ride_height: dict[int, float] = {}
+        self._gita_motion: tuple | None = None  # t, pos, top, velocity, acceleration
         self._tip_history: deque[tuple[float, float]] = deque()
         self.level: float | None = None  # The wand's place in its range, 0..1.
         self._ride_rate = 0.0
@@ -829,6 +861,10 @@ class DroneFleet:
         self._was_playing = False
         self._quiet_since: float | None = None
         self._auto_launched: set[int] = set()
+        self._to_launch: set[int] = set()  # Conducting would fly these, once they can.
+        self._launch_retry = -math.inf
+        self._refused = ""  # The last reason one could not, as told to the page.
+        self.notices: list[str] = []  # For the page's banner; the engine passes them on.
         self.dance = "weave"
         self._previous_dance = "weave"
         self._dance_switched = -math.inf
@@ -1016,8 +1052,8 @@ class DroneFleet:
         for name, spot in spots:
             if gita is not None:
                 gap = float(np.hypot(spot[0] - gita[0][0], spot[2] - gita[0][2]))
-                if gap < GITA_RADIUS:
-                    return f"{name} is {gap:.2f} m from Gita; move it at least {GITA_RADIUS} m away"
+                if gap < GITA_TAKEOFF_RADIUS:
+                    return f"{name} is {gap:.2f} m from Gita; move it at least {GITA_TAKEOFF_RADIUS} m away"
         # Spacing only matters between drones that will both fly. The mocap
         # also sees drones with no controller plugged in: the Dance Studio had
         # two parked side by side while one other drone flew.
@@ -1045,6 +1081,8 @@ class DroneFleet:
 
     def land(self, index: int | None = None, by_hand: bool = True) -> None:
         targets = {u.index for u in self._targets(index)}
+        if by_hand:
+            self._to_launch -= targets  # Landing one by hand keeps it down this piece.
         if by_hand and self._was_playing:
             self._held_down.update(targets)
         self._takeoffs = [(t, i) for t, i in self._takeoffs if i not in targets]
@@ -1366,16 +1404,33 @@ class DroneFleet:
             self._was_playing = playing
             return
         if playing and not self._was_playing:
-            grounded = [u.index for u in self.units if self._state(u.index) == "ready"]
+            self._to_launch = {u.index for u in self.units if self._state(u.index) == "ready"}
+            self._launch_retry = -math.inf
+            self._refused = ""
+        if not playing:
+            self._to_launch.clear()
+        elif self._to_launch and now >= self._launch_retry:
+            self._launch_retry = now + AUTO_RETRY_SECONDS
             launched = []
-            for index in grounded:
+            for index in sorted(self._to_launch):
+                if self._state(index) != "ready":
+                    continue
                 self.takeoff(index)
                 if self._airborne(index):
                     launched.append(index)
+            self._to_launch -= set(launched) | {i for i in self._to_launch if self._state(i) != "ready"}
             self._auto_launched.update(launched)
             if launched:
                 self.message = "You started conducting: " + self.message[0].lower() + self.message[1:]
-        if playing:
+                self._refused = ""
+            elif self._to_launch and self.message != self._refused:
+                # Said once (and again if the reason changes): it is easy to
+                # miss on the drone panel while conducting.
+                self._refused = self.message
+                self.notices.append(f"{self.message}. It will take off once it can, while you conduct.")
+        if playing or self.following:
+            # (Riding on Gita, the wand steers Gita and may make no music: that
+            # is no reason to land.)
             self._quiet_since = None
         elif self._auto_launched:
             self._quiet_since = self._quiet_since or now
@@ -1422,6 +1477,9 @@ class DroneFleet:
         flying = [u for u in self.units if u.link.status().get("state") in FLYING_STATES]
         landing = self._height_hazards(now, flying, fixes)
         self._track_spots(now, flying, fixes)
+        gita = self._gita_now(now)
+        if self.following:
+            self._assign_rides(fixes, gita)
         for unit in self.units:
             sticks = Sticks()
             fix = fixes.get(unit.index)
@@ -1439,9 +1497,12 @@ class DroneFleet:
                 if hold.home is None:
                     hold.home = fix.pos.copy()
                 pilot.learn(now)
-                roll, pitch = pilot.sideways(now, hold.home)
+                spot, moving, height = self._leg_target(unit.index, pilot, fix, hold, gita)
+                roll, pitch = pilot.sideways(now, spot, *(moving or ()))
                 target, rate = self._ride, self._ride_rate
-                if pilot.phase == "identifying":
+                if height is not None:
+                    target, rate = height, 0.0  # Riding with Gita: the wand steers Gita, not this.
+                elif pilot.phase == "identifying":
                     # Steady while it learns its sticks: a full-throttle climb
                     # once swamped what the sticks were doing.
                     target, rate = self._id_height.setdefault(unit.index, float(fix.pos[1])), 0.0
@@ -1472,6 +1533,94 @@ class DroneFleet:
         hold.heading = pilot.model.heading if pilot.phase == "flying" else None
         hold.roll_sign = float(pilot.model.roll_sign)
 
+    # Following Gita.
+
+    def follow_gita(self, on: bool) -> str:
+        """Ride above Gita, or go back to their own spots. Returns what the
+        drones will do, for the page."""
+        if on == self.following:
+            return ""
+        self.following = on
+        if on:
+            self._ride_spot.clear()
+            if self._gita_now(self._last_now) is None:
+                return "The drones will ride on Gita once the mocap can see it"
+            return "The drones are climbing to ride on Gita"
+        for index, leg in list(self._legs.items()):
+            if leg == "rise":
+                del self._legs[index]  # Never left its spot: just come back down.
+            else:
+                self._legs[index] = "leave"
+        self._ride_spot.clear()
+        return "The drones are going back to their own spots"
+
+    def _gita_now(self, now: float) -> tuple[np.ndarray, float, np.ndarray, np.ndarray] | None:
+        """Where Gita is, how tall, and its velocity and acceleration
+        (smoothed), worked out once per tick."""
+        if self._gita_motion is not None and self._gita_motion[0] == now:
+            return self._gita_motion[1:]
+        place = self.gita_place()
+        if place is None:
+            self._gita_motion = None
+            return None
+        pos, top = np.asarray(place[0], float), float(place[1])
+        vel, acc = np.zeros(3), np.zeros(3)
+        if self._gita_motion is not None and 0 < now - self._gita_motion[0] < 0.5:
+            t0, p0, _, v0, a0 = self._gita_motion
+            step = now - t0
+            vel = v0 + ((pos - p0) / step - v0) * (1 - math.exp(-step / GITA_SMOOTHING))
+            acc = a0 + ((vel - v0) / step - a0) * (1 - math.exp(-step / GITA_TURN_SMOOTHING))
+        self._gita_motion = (now, pos, top, vel, acc)
+        return pos, top, vel, acc
+
+    def _assign_rides(self, fixes: dict[int, Fix | None], gita) -> None:
+        """Give each drone riding (or about to) a spot on the ring, matched so
+        the paths in are shortest overall, which keeps them from crossing."""
+        riders = sorted(u.index for u in self.units
+                        if (p := self._pilots.get(u.index)) is not None and p.phase == "flying"
+                        and fixes.get(u.index) is not None and fixes[u.index].pos is not None)
+        if not riders or gita is None or set(riders) == set(self._ride_spot):
+            return
+        spots = [np.array(s) for s in RIDE_SPOTS[min(len(riders), max(RIDE_SPOTS))]]
+        here = {i: fixes[i].pos[[0, 2]] - gita[0][[0, 2]] for i in riders}
+        best = min(itertools.permutations(range(len(spots)), len(riders)),
+                   key=lambda order: sum(float(np.hypot(*(spots[k] - here[i]))) for i, k in zip(riders, order)))
+        self._ride_spot = {i: spots[k] for i, k in zip(riders, best)}
+        self._ride_rank = {i: rank for rank, i in enumerate(riders)}
+
+    def _leg_target(self, index: int, pilot: FlightController, fix: Fix, hold: Pilot, gita
+                    ) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray] | None, float | None]:
+        """Where this drone flies to, how that spot is moving (velocity and
+        acceleration), and at what height (None: the wand's), for its leg of
+        following Gita."""
+        leg = self._legs.get(index)
+        if self.following and leg is None and pilot.phase == "flying" and index in self._ride_spot:
+            leg = self._legs[index] = "rise"
+            self._rise_from[index] = fix.pos.copy()
+        if leg is None:
+            return hold.home, None, None
+        if gita is not None:
+            bottom, top = HEIGHT_LIMITS
+            self._ride_height[index] = min(top, gita[1] + GITA_CLEARANCE + RIDE_STEP * self._ride_rank.get(index, 0))
+        height = self._ride_height.get(index, float(fix.pos[1]))
+        if leg == "rise":
+            if gita is not None and index in self._ride_spot and fix.pos[1] >= height - RIDE_CLIMBED:
+                leg = self._legs[index] = "ride"
+            else:
+                return self._rise_from[index], None, height
+        if leg == "ride":
+            if gita is None or index not in self._ride_spot:
+                return fix.pos.copy(), None, height  # Gita out of sight: wait where it is.
+            spot = gita[0].copy()
+            spot[[0, 2]] += self._ride_spot[index]
+            return spot, (gita[2][[0, 2]], gita[3][[0, 2]]), height
+        # Leaving: home at riding height, down once clear of Gita.
+        clear = gita is None or float(np.hypot(*(fix.pos - gita[0])[[0, 2]])) >= GITA_RADIUS + 0.1
+        if clear or float(np.hypot(*(fix.pos - hold.home)[[0, 2]])) < RIDE_HOME:
+            del self._legs[index]
+            return hold.home, None, None
+        return hold.home, None, height
+
     # Height mode's spots.
 
     def _track_spots(self, now: float, flying: list[DroneUnit], fixes: dict[int, Fix | None]) -> None:
@@ -1485,6 +1634,7 @@ class DroneFleet:
             hold.phase, hold.heading, hold.status = "waiting", None, "Waiting for takeoff"
             self._pilots.pop(unit.index, None)
             self._id_height.pop(unit.index, None)
+            self._legs.pop(unit.index, None)
             fix = fixes.get(unit.index)
             if unit.link.kind == "sim" and fix is not None:
                 hold.home = fix.pos.copy()
@@ -1649,6 +1799,8 @@ class DroneFleet:
             "heightRange": list(self.height_range),
             "heightLimits": list(HEIGHT_LIMITS),
             "rideHeight": self._ride,
+            "following": self.following,
+            "legs": {COLORS[i]["name"]: leg for i, leg in self._legs.items()},
             "wandLevel": self.level,
             "drones": drones,
         }

@@ -209,6 +209,29 @@ function HeightBand({ drones }: { drones: Drones }) {
   );
 }
 
+// Follow mode: the same switch as a stab of the wand.
+function RideOnGita({ drones }: { drones: Drones }) {
+  const legs = Object.entries(drones.legs);
+  const words = { rise: "climbing", ride: "riding", leave: "going home" } as const;
+  return (
+    <div className="row">
+      <button
+        className="button"
+        title="Or stab the wand along its length, fast"
+        onClick={() => live.send({ type: "follow.set", on: !drones.following })}
+      >
+        {drones.following ? "Back to their spots" : "Ride on Gita"}
+      </button>
+      <span className="hint grow">
+        {drones.following
+          ? "The arrow keys drive Gita; the drones ride on top."
+          : "A fierce stab of the wand switches this on and off."}
+        {legs.length > 0 && " " + legs.map(([name, leg]) => `${name} ${words[leg]}`).join(", ") + "."}
+      </span>
+    </div>
+  );
+}
+
 // Sorting the marker cloud: needed before real drones can fly in Perform.
 function SceneBox() {
   const { state } = useLive(4);
@@ -431,6 +454,8 @@ export function DronePanel() {
         <SceneBox />
 
         {drones.style !== "follow" && <HeightBand drones={drones} />}
+
+        <RideOnGita drones={drones} />
 
         <Slider
           label="Power limit"

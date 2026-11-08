@@ -31,7 +31,7 @@ from .mocap.scene import SceneTracker
 from .mocap.sim import SimulatedConductor
 from .mocap.wand import UpAxisDetector, WandTracker
 from .robots.drones import MAX_DRONES, DroneFleet, Sticks
-from .robots.gita import Gita
+from .robots.gita import Gita, floor_point
 from .robots.reachy import DATASETS, Reachy
 
 log = logging.getLogger(__name__)
@@ -97,6 +97,7 @@ class Engine:
         self.estopped = False
         self.last_flourish: float | None = None
         self.last_circle: float | None = None
+        self.follow_gita = False  # The stab-switched mode: the wand steers Gita, the drones ride on it.
         self._pinned_since: float | None = None
         self._gita_seeded = -1
         self._recaptured = -math.inf
@@ -291,7 +292,9 @@ class Engine:
             self._pending_beats.append(self.wand.beat)
         if self.wand.flourish:
             self._fire_flourish(t)
-        if self.wand.circle:
+        if self.wand.stab:
+            self.set_follow_gita(not self.follow_gita)
+        if self.wand.circle and not self.follow_gita:  # (Riding on Gita, a flip would land on it.)
             flipping = self.drones.backflip(t, np.array(self.wand.tip))
             self.last_circle = t
             if flipping:
@@ -357,6 +360,8 @@ class Engine:
             self.sequencer.fancy = self.wand.circling
             notes = self.sequencer.advance(now, self.music)
         self._pending_notes.extend(notes)
+        pointed = floor_point(self.wand.tip, self.wand.butt) if self.wand.tracked else None
+        self.gita.aim(self._gita_pose(now), pointed, dt)
         self.gita.update(dt, now, self.wand, self.music)
         self.reachy.update(
             now, dt, self.wand, self.music, notes, self._pending_beats[beats_before:]
@@ -364,6 +369,8 @@ class Engine:
         self._seed_gita()
         self._recapture_if_short(now)
         self.drones.update(dt, now, self.wand, self.music)
+        self.notices.extend(self.drones.notices)
+        self.drones.notices.clear()
         if self.gita.link.kind != "sim":
             self.scene.learn_gita_front(self.gita.gate.output[0])
 
@@ -419,6 +426,7 @@ class Engine:
             "estop": self.estopped,
             "flourish": self.last_flourish is not None and now - self.last_flourish < 2.5,
             "circling": self.wand.circling,
+            "followGita": self.follow_gita,
             "mocap": self._mocap_snapshot(now),
             "wand": {
                 "tracked": wand.tracked,
@@ -482,8 +490,31 @@ class Engine:
 
     # Commands from the dashboard. Each returns True if the config changed.
 
+    def set_follow_gita(self, on: bool) -> None:
+        """Follow mode, switched by a stab of the wand: Gita is driven from
+        the dashboard (the arrow keys) and the drones ride on top of it. Off
+        again, Gita goes back to what it was doing and the wand conducts the
+        drones' height as before."""
+        if on == self.follow_gita:
+            return
+        if on and not self.gita.drive_by_keys(True):
+            self.notices.append(f"Stab, but {self.gita.message[0].lower()}{self.gita.message[1:]}")
+            return
+        if not on:
+            self.gita.drive_by_keys(False)
+        self.follow_gita = on
+        drones = self.drones.follow_gita(on)
+        if on:
+            self.notices.append("Stab! Drive Gita with the arrow keys (or W A S D); the drones ride on top. "
+                                "Stab again to switch back. " + drones)
+        else:
+            self.notices.append("Stab! The wand conducts the drones again. " + drones)
+
     def emergency_stop(self) -> None:
         self.estopped = True
+        if self.follow_gita:
+            self.follow_gita = False
+            self.drones.follow_gita(False)
         self.gita.emergency_stop()
         self.reachy.emergency_stop()
         self.drones.emergency_stop()
@@ -535,6 +566,18 @@ class Engine:
         self._gita_seeded = self.scene.version
         link.x, link.z = float(track.pos[0]), float(track.pos[2])
         link.heading = float(track.yaw + (self.scene.gita_front or 0.0))
+
+    def _gita_pose(self, now: float) -> tuple[float, float, float | None] | None:
+        """Where Gita is on the floor and which way it faces (None until the
+        mocap has seen it drive forward), for driving it to a pointed spot."""
+        link = self.gita.link
+        if link.kind == "sim":
+            return float(link.x), float(link.z), float(link.heading)
+        track = self.scene.gita
+        if track is None or not track.tracked(now):
+            return None
+        front = self.scene.gita_front
+        return float(track.pos[0]), float(track.pos[2]), None if front is None else float(track.yaw + front)
 
     def _gita_place(self) -> tuple[np.ndarray, float] | None:
         """Gita's position and height, for keeping the drones clear of it."""

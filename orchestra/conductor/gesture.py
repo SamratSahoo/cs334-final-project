@@ -191,6 +191,98 @@ class FlourishDetector:
         return False
 
 
+class StabDetector:
+    """Notices a fierce stab: the wand thrust through the air along its own
+    length, like a spear, fast, far, straight and level.
+
+    Measured on session 20261108-014526, where the conductor stabbed again
+    and again: each thrust carried the tip 0.8-1.1 m horizontally, as straight
+    as a ruler (0.92-1.0), lined up with the wand itself (0.9-1.0), rising or
+    falling under 11 cm, peaking at 2.2-3.5 m/s. Across six other sessions of
+    conducting, circling, shaking and flips, nothing passed even looser bars
+    than these. Conducting moves the wand across itself, not along it, and up
+    and down more than out.
+
+    `update` returns True once, as a stab ends. The pull back that follows
+    looks just like a stab the other way, so after one fires the next must
+    wait COOLDOWN seconds.
+    """
+
+    WINDOW = 1.5  # Seconds of path kept: longer than any one thrust.
+    SPEED_SPAN = 0.04  # Seconds over which the speed is measured.
+    PEAK = 2.0  # m/s the tip must reach: a fierce stab, not a reach.
+    PEAK_GLITCH = 8.0  # Faster than this is the tracker jumping, not a hand.
+    EDGE = 0.3  # A thrust starts and ends where it is below this share of its peak...
+    TURN = 0.5  # ...or heading more than 60 degrees off its line.
+    MIN_REACH = 0.5  # Metres it must carry the tip horizontally...
+    MIN_STRAIGHT = 0.9  # ...this straight (distance over path)...
+    MIN_ALONG = 0.85  # ...this closely along the wand's own length...
+    MAX_RISE = 0.3  # ...rising or falling at most this share of the reach...
+    # ...and quickly. Stabs took 0.37-0.66 s; moving the wand back the same way
+    # took 0.75-0.84 s, peaking at 1.7-1.95 m/s, which this and PEAK both keep
+    # out. (So does a brisk push to steer Gita, as it should.)
+    DURATION = (0.15, 0.7)  # Seconds.
+    COOLDOWN = 1.5
+
+    def __init__(self) -> None:
+        self._path: deque[tuple[float, np.ndarray, np.ndarray, np.ndarray]] = deque()  # t, tip, butt, velocity
+        self._done_until = -1e9  # Thrusts peaking before this have been judged.
+        self._last = -1e9
+
+    def reset(self) -> None:
+        self._path.clear()
+        self._done_until = -1e9
+
+    def update(self, t: float, tip: np.ndarray, butt: np.ndarray) -> bool:
+        path = self._path
+        velocity = np.zeros(2)
+        for when, before, _, _ in reversed(path):
+            if t - when >= self.SPEED_SPAN:
+                velocity = (tip - before)[[0, 2]] / (t - when)
+                break
+        path.append((t, tip.copy(), butt.copy(), velocity))
+        while path and t - path[0][0] > self.WINDOW:
+            path.popleft()
+        # Judge a thrust once it is over: the fastest moment not yet judged,
+        # once the tip has slowed well below it or turned away from its line.
+        # (Pulled straight back, the tip never slowed enough, and the stab and
+        # its pull back ran together into one crooked move.)
+        speeds = [float(np.hypot(*p[3])) for p in path]
+        fresh = [i for i in range(len(path)) if path[i][0] > self._done_until]
+        if not fresh:
+            return False
+        # (Among moments not yet judged: a tracker glitch, judged and thrown
+        # out, once stayed the fastest thing in view and hid a real stab.)
+        peak_at = max(fresh, key=speeds.__getitem__)
+        peak = speeds[peak_at]
+        if peak < self.PEAK:
+            return False
+        line = path[peak_at][3] / peak
+
+        def on_line(i: int) -> bool:
+            return speeds[i] >= self.EDGE * peak and float(path[i][3] @ line) >= self.TURN * speeds[i]
+
+        if on_line(len(path) - 1):
+            return False  # Still going.
+        self._done_until = path[peak_at][0]
+        start = next((i for i in range(peak_at, -1, -1) if not on_line(i)), None)
+        if start is None or peak > self.PEAK_GLITCH or t - self._last < self.COOLDOWN:
+            return False  # Began before the window, or a glitch, or the pull back.
+        seg = np.array([p[1] for p in list(path)[start:]])
+        moved = seg[-1] - seg[0]
+        reach = float(np.hypot(moved[0], moved[2]))
+        travel = float(np.sum(np.linalg.norm(np.diff(seg, axis=0), axis=1)))
+        axis = path[peak_at][1] - path[peak_at][2]
+        along = abs(float(moved @ axis)) / max(float(np.linalg.norm(moved) * np.linalg.norm(axis)), 1e-9)
+        took = t - path[start][0]
+        if (reach >= self.MIN_REACH and travel > 0 and np.linalg.norm(moved) / travel >= self.MIN_STRAIGHT
+                and along >= self.MIN_ALONG and abs(moved[1]) <= self.MAX_RISE * reach
+                and self.DURATION[0] <= took <= self.DURATION[1]):
+            self._last = t
+            return True
+        return False
+
+
 class CircleDetector:
     """Notices the wand tracing circles: round loops, one after another, all
     the same way round.
@@ -323,6 +415,7 @@ class WandFeatures:
     flourish: bool = False  # Fired by a deliberate burst of fast up-down shakes.
     circling: bool = False  # The wand is tracing circles, for as long as it does.
     circle: bool = False  # Fired once as circling begins (at most every 8 s).
+    stab: bool = False  # Fired once by a fierce stab of the wand along its length.
 
 
 def _ease(current: float, target: float, dt: float, tau: float) -> float:
@@ -347,6 +440,7 @@ class GestureAnalyzer:
         self.detector = BeatDetector(meter=meter)
         self.flourish_detector = FlourishDetector()
         self.circle_detector = CircleDetector()
+        self.stab_detector = StabDetector()
         self.tip_filter = OneEuroFilter()
         self.butt_filter = OneEuroFilter()
         self._t: float | None = None
@@ -365,6 +459,7 @@ class GestureAnalyzer:
         self.detector.reset()
         self.flourish_detector.reset()
         self.circle_detector.reset()
+        self.stab_detector.reset()
         self.tip_filter.reset()
         self.butt_filter.reset()
         self._t = None
@@ -390,6 +485,7 @@ class GestureAnalyzer:
         beat = None
         flourish = False
         circle = self.circle_detector.update(pose.t, tip)
+        stab = self.stab_detector.update(pose.t, tip, butt)
         if self._previous_tip is not None and dt > 0:
             velocity = (tip - self._previous_tip) / dt
             self._velocity = velocity
@@ -446,6 +542,7 @@ class GestureAnalyzer:
             flourish=flourish,
             circling=self.circle_detector.circling,
             circle=circle,
+            stab=stab,
         )
 
 

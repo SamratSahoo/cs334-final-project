@@ -8,6 +8,7 @@ export interface Tick {
   estop: boolean;
   flourish: boolean;
   circling: boolean; // The wand is tracing circles: backflips, and the music dresses up.
+  followGita: boolean; // Switched by a stab: the wand steers Gita, and the drones ride on it.
   mocap: {
     source: "sim" | "natnet" | "relay" | "replay";
     fps: number;
@@ -57,7 +58,9 @@ export interface Tick {
   };
   gita: {
     mode: Mode;
-    style: "dance" | "steer";
+    style: "dance" | "steer" | "point";
+    keyed: boolean; // Follow mode: driven by the arrow keys while the drones ride on it.
+    goal: [number, number] | null; // The spot on the floor (x, z) it is driving to, pointed at with the wand.
     linear: number;
     angular: number;
     stale: boolean;
@@ -210,6 +213,8 @@ export interface Drones {
   heightLimits: [number, number];
   rideHeight: number; // The height being flown to now.
   wandLevel: number | null; // The wand's place in its recent range, 0 bottom .. 1 top.
+  following: boolean; // Riding on Gita.
+  legs: Record<string, "rise" | "ride" | "leave">; // Each drone's part in that, by colour.
   power: number;
   maxPower: number;
   stopped: boolean;
