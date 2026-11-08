@@ -1094,19 +1094,33 @@ def test_flipping_marker_yaw_does_not_turn_the_holds_aim():
     assert fleet._holds[0].phase == "flying" and max(worst) < 0.08
 
 
-def test_a_drone_moving_away_while_held_gets_its_heading_checked_again():
+def turn_models(fleet, radians, index=0):
+    """As if the controller had learnt a heading this far wrong."""
+    c, s = math.cos(radians), math.sin(radians)
+    for model in fleet._pilots[index].side.models.values():
+        for sign in (1, -1):
+            A, S = model.theta[sign][:2]
+            model.theta[sign][:2] = (A * c - S * s, A * s + S * c)
+
+
+@pytest.mark.parametrize("wrong_by", [150, 180])
+def test_a_model_gone_wrong_is_put_right_before_the_drone_goes_far(wrong_by):
+    """Regression: on a wrong heading Blue was pushed 0.8 m in 2 s before the
+    hold noticed. A model this wrong misses what the drone does on every push,
+    and is relearnt."""
     fleet, link, home = coasting_fleet(heading=0.4)
     fleet.takeoff()
     t = fly_for(fleet, link, 0.0, 12.0)
-    hold = fleet._holds[0]
-    assert hold.phase == "flying"
-    hold.heading += math.radians(150)  # As if its test had come out wrong.
-    link.vx += 0.2  # And something nudges it off.
-    t = fly_for(fleet, link, t, 15.0)
-    assert fleet._retests[0] >= 1
-    assert hold.phase == "flying"
-    assert abs(math.remainder(hold.heading - 0.4, 2 * math.pi)) < math.radians(20)
-    assert math.hypot(link.x - home[0], link.z - home[1]) < 0.08
+    assert fleet._holds[0].phase == "flying"
+    turn_models(fleet, math.radians(wrong_by))
+    link.vx += 0.15  # Off its spot, so the hold pushes.
+    start = (link.x, link.z)
+    far = []
+    t = fly_for(fleet, link, t, 10.0, each=lambda k: far.append(math.hypot(link.x - start[0], link.z - start[1])))
+    assert max(far) < 0.45  # A fraction of the 0.8 m...
+    assert fleet._holds[0].phase == "flying"
+    assert abs(math.remainder(fleet._holds[0].heading - 0.4, 2 * math.pi)) < math.radians(10)
+    assert math.hypot(link.x - home[0], link.z - home[1]) < 0.05  # ...and back over its spot.
 
 
 
@@ -1252,33 +1266,18 @@ def test_a_drone_still_climbing_waits_until_steady_to_flip():
     assert np.linalg.norm(seen[first - 1][1]) <= 0.25 + 1e-6  # ...from a steady hover.
 
 
-def test_a_wrong_heading_is_caught_within_a_second_not_after_metres():
-    """Regression: on a wrong heading Blue was pushed 0.8 m in 2 s before the
-    hold noticed."""
-    fleet, link, home = coasting_fleet(heading=0.4)
-    fleet.takeoff()
-    t = fly_for(fleet, link, 0.0, 12.0)
-    hold = fleet._holds[0]
-    hold.heading += math.radians(180)  # As if its test had come out back to front.
-    link.vx += 0.15  # Off its spot, so the hold pushes.
-    start = (link.x, link.z)
-    caught = []
-    t = fly_for(fleet, link, t, 3.0, each=lambda k: caught.append((k, link.x, link.z))
-                if hold.phase != "flying" and not caught else None)
-    k, x, z = caught[0]
-    assert k * 0.01 < 1.2  # Caught within about a second...
-    assert math.hypot(x - start[0], z - start[1]) < 0.3  # ...having gone a fraction of the 0.8 m.
-
-
 @pytest.mark.parametrize("heading", [0.0, 2.0])
 def test_holding_through_slides_and_shoves_never_mistakes_braking_for_a_wrong_heading(heading):
     fleet, link, home = coasting_fleet(heading=heading)
     fleet.takeoff()
     t = fly_for(fleet, link, 0.0, 12.0)
+    phases = set()
 
     def shove(k):
+        phases.add(fleet._holds[0].phase)
         if k % 400 == 0:
             link.vx += 0.3 * (1 if (k // 400) % 2 else -1)
             link.vz += 0.2
     t = fly_for(fleet, link, t, 20.0, breeze=0.02, each=shove)
-    assert fleet._holds[0].phase == "flying" and not fleet._retests.get(0)
+    assert phases == {"flying"}  # Never sent back to learn its sticks again.
+    assert math.hypot(link.x - home[0], link.z - home[1]) < 0.05

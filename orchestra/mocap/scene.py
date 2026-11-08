@@ -38,11 +38,22 @@ DRONE_MAX_EXTENT = 0.12
 GITA_LINK = 0.25
 GITA_HEIGHT = (0.2, 0.85)
 GITA_MAX_EXTENT = 0.5
+# A pair is what the wand is. In the Dance Studio's recording it was held
+# still at 0.67 m, inside Gita's height band, and a capture took it for Gita,
+# which then claimed its markers so the wand was never tracked. The Kitchen's
+# Gita showed 5.
+GITA_MIN_MARKERS = 3
 
 DRONE_GATE = 0.12  # How far a drone's markers may be from where it was expected.
 GITA_GATE = 0.3
 BACKGROUND_RADIUS = 0.02
 WAND_ISOLATION = 0.3  # A resting wand's two markers have nothing else this close.
+# But a lone pair on the floor is more likely a drone with a marker hidden: one
+# such pair, 4.2 cm apart, was taken for the wand, and the wand tracker
+# followed it instead of the real wand. So a resting wand must be off the
+# floor, and as long as the wand is known to be (within this).
+RESTING_WAND_MIN_HEIGHT = DRONE_MAX_HEIGHT
+RESTING_WAND_TOLERANCE = 0.015
 LOST_SECONDS = 0.3
 
 # Following a robot. Each is tracked as the shape its markers made at capture,
@@ -161,6 +172,7 @@ class SceneTracker:
         self._auto_tried = -math.inf
         self.version = 0  # Bumped by every capture, so others can notice a new scene.
         self.expected_drones: int | None = None  # How many drones are connected, if known.
+        self.expected_wand_length: float | None = None  # The wand's spacing, if known.
         # Which way Gita's front points, relative to its markers' turn. The
         # markers say how far it has turned, not where its front is, so this is
         # learnt the first time it drives forward (or set by hand).
@@ -252,7 +264,8 @@ class SceneTracker:
             members = [points[rest[i]] for i in group]
             centre = np.mean(members, axis=0)
             low, high = GITA_HEIGHT
-            if 2 <= len(members) <= 8 and low <= centre[1] <= high and _extent(members) < GITA_MAX_EXTENT:
+            if (GITA_MIN_MARKERS <= len(members) <= 8 and low <= centre[1] <= high
+                    and _extent(members) < GITA_MAX_EXTENT):
                 gitas.append((group, members, centre))
         # Several candidates means something else looks like Gita; take the one
         # with the most markers and say so.
@@ -289,7 +302,10 @@ class SceneTracker:
                     partner = [k for k, c in enumerate(background_points)
                                if k != j and np.linalg.norm(background_points[j] - c) <= WAND_ISOLATION]
                     spacing = float(np.linalg.norm(a - background_points[j]))
-                    if partner == [i] and 0.03 <= spacing <= 0.3:
+                    known = self.expected_wand_length
+                    if (partner == [i] and 0.03 <= spacing <= 0.3
+                            and min(a[1], background_points[j][1]) >= RESTING_WAND_MIN_HEIGHT
+                            and (known is None or abs(spacing - known) <= RESTING_WAND_TOLERANCE)):
                         resting = (i, j, spacing)
                         break
         if resting:
