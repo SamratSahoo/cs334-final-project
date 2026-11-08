@@ -129,9 +129,12 @@ class Audio {
     const context = this.context;
     const buffer = this.buffers.get(note.s);
     if (!this.enabled || !context || !buffer || this.clockGap === null) return;
-    const when = Math.max(context.currentTime, note.at + this.clockGap + PLAYOUT_DELAY);
+    // Heard on time: the device's own output latency taken off (the composer
+    // already aims its beats a little ahead of the conductor's strokes).
+    const device = (context as AudioContext & { outputLatency?: number }).outputLatency || context.baseLatency || 0;
+    const when = Math.max(context.currentTime, note.at + this.clockGap + PLAYOUT_DELAY - Math.min(0.08, device));
     this.voice(buffer, when, note.g, note.r, note.p, note.l, this.sections[note.sec], note.a ?? 0, note.w ?? 0,
-      note.f ?? 0);
+      note.f ?? 0, note.rl ?? 0, note.hp ?? 0);
   }
 
   async audition(sample: Sample) {
@@ -156,6 +159,8 @@ class Audio {
     attack = 0,
     wet = 0,
     lowpass = 0,
+    release = 0,
+    highpass = 0,
   ) {
     const context = this.context!;
     const source = context.createBufferSource();
@@ -164,16 +169,24 @@ class Audio {
     const level = context.createGain();
     const panner = context.createStereoPanner();
     panner.pan.value = pan;
+    // Each instrument softened above its own frequency (warmth), and thinned
+    // below its own where only its breath is wanted.
+    let head: AudioNode = source;
     if (lowpass > 0) {
-      // Each instrument softened above its own frequency: warmth.
       const soften = context.createBiquadFilter();
       soften.type = "lowpass";
       soften.frequency.value = lowpass;
       soften.Q.value = 0.6;
-      source.connect(soften).connect(level);
-    } else {
-      source.connect(level);
+      head = head.connect(soften);
     }
+    if (highpass > 0) {
+      const thin = context.createBiquadFilter();
+      thin.type = "highpass";
+      thin.frequency.value = highpass;
+      thin.Q.value = 0.6;
+      head = head.connect(thin);
+    }
+    head.connect(level);
     level.connect(panner).connect(destination);
     if (wet > 0 && this.reverb) {
       const send = context.createGain();
@@ -187,8 +200,9 @@ class Audio {
     level.gain.setValueAtTime(0, when);
     level.gain.linearRampToValueAtTime(gain, when + rise);
     if (length > 0) {
-      // A long, soft tail rather than a cut: notes melt into the reverb.
-      const tail = Math.max(0.08, length * 0.35);
+      // A soft tail rather than a cut: notes melt into the reverb. When the
+      // composer gives one, its own (short enough that chords never smear).
+      const tail = release > 0 ? release / 3 : Math.max(0.08, length * 0.35);
       level.gain.setTargetAtTime(0, when + Math.max(length, rise), tail);
       source.start(when);
       source.stop(when + length + tail * 5);

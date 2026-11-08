@@ -241,6 +241,8 @@ export interface Note {
   a?: number; // Seconds to swell in over.
   w?: number; // Reverb send, 0..1.
   f?: number; // Hz to soften above (a lowpass); 0 or absent for none.
+  rl?: number; // Seconds to die away when it ends; 0 or absent: the browser chooses.
+  hp?: number; // Hz to thin below (a highpass); 0 or absent for none.
 }
 
 export interface BeatEvent {
