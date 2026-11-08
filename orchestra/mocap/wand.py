@@ -52,13 +52,82 @@ def to_room(marker: Marker, up_axis: str) -> np.ndarray:
     return np.array((marker.x, marker.y, marker.z))
 
 
+# Each room's Motive streams its own way up: the Kitchen's Z up, the Dance
+# Studio's Y up. Read sideways, a wand waved up and down reads as moving
+# forward and back, and a drone taking off is never seen to rise. The floor
+# gives the answer: robots lying on it put many markers within a few
+# centimetres of zero up, and nothing is ever below it. Along a floor axis,
+# markers spread metres either way.
+FLOOR_BAND = (-0.05, 0.15)  # Up coordinate of markers on robots lying on the floor.
+UNDER_FLOOR = -0.15  # Below this is under the floor, which only a floor axis allows.
+AXIS_WINDOW = 50  # Frames looked at together.
+AXIS_MIN_FLOOR = 0.2  # Share of markers in FLOOR_BAND for an axis to look like up...
+AXIS_MAX_UNDER = 0.05  # ...with at most this share under the floor.
+AXIS_AGREE = 2  # Windows in a row that must agree.
+
+
+def up_axis_of(points: np.ndarray) -> str | None:
+    """Which raw axis, "y" or "z", is up, from (y, z) marker coordinates.
+    None when it cannot be told, such as with nothing on the floor in view."""
+    if len(points) == 0:
+        return None
+    low, high = FLOOR_BAND
+    looks_up = []
+    for axis, values in zip(("y", "z"), points.T):
+        on_floor = float(np.mean((values >= low) & (values <= high)))
+        under = float(np.mean(values < UNDER_FLOOR))
+        if on_floor >= AXIS_MIN_FLOOR and under <= AXIS_MAX_UNDER:
+            looks_up.append(axis)
+    return looks_up[0] if len(looks_up) == 1 else None
+
+
+@dataclass
+class UpAxisDetector:
+    """Works out which way is up from the first second or so of a stream,
+    then stays quiet: it decides once per stream."""
+
+    decided: str | None = None
+    _points: list[tuple[float, float]] = field(default_factory=list)
+    _frames: int = 0
+    _votes: list[str | None] = field(default_factory=list)
+
+    def reset(self) -> None:
+        self.decided = None
+        self._points.clear()
+        self._frames = 0
+        self._votes.clear()
+
+    def update(self, markers: Iterable[Marker]) -> str | None:
+        """Take in a frame. Returns the up axis on the frame it is decided."""
+        if self.decided is not None:
+            return None
+        self._points.extend((m.y, m.z) for m in markers)
+        self._frames += 1
+        if self._frames < AXIS_WINDOW:
+            return None
+        self._votes.append(up_axis_of(np.array(self._points, dtype=float).reshape(-1, 2)))
+        self._points.clear()
+        self._frames = 0
+        last = self._votes[-AXIS_AGREE:]
+        if len(last) == AXIS_AGREE and last[0] is not None and len(set(last)) == 1:
+            self.decided = last[0]
+            return self.decided
+        return None
+
+
 @dataclass
 class WandTracker:
     up_axis: str = "y"
     # Spacing between the markers in metres. None means "learn it from the
     # frames where exactly two markers are visible".
     length: float | None = None
-    tolerance: float = 0.05
+    # How far a pair's spacing may be from a known length. The real wand
+    # measured 7.1-7.7 cm in every recording. At 5 cm this let a parked
+    # drone's two markers, 4.2 cm apart on the floor, pass for the wand, and
+    # the tracker followed them instead (session 20261107-233858).
+    tolerance: float = 0.015
+    # While the length is still being learned, the guess is rougher.
+    learning_tolerance: float = 0.05
     last: WandPose | None = None
     _samples: list[float] = field(default_factory=list)
     _last_seen: float = 0.0
@@ -97,12 +166,13 @@ class WandTracker:
 
     def _candidate_pairs(self, points: list[np.ndarray]) -> list[tuple[np.ndarray, np.ndarray]]:
         expected = self.expected_spacing()
+        tolerance = self.tolerance if self.length is not None else self.learning_tolerance
         pairs = []
         for a, b in combinations(points, 2):
             spacing = float(np.linalg.norm(a - b))
             if not self._spacing_ok(spacing):
                 continue
-            if expected is not None and abs(spacing - expected) > self.tolerance:
+            if expected is not None and abs(spacing - expected) > tolerance:
                 continue
             pairs.append((a, b))
         return pairs

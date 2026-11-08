@@ -29,7 +29,7 @@ from .mocap.relay import RelayClient
 from .mocap.replay import ReplaySource, resolve
 from .mocap.scene import SceneTracker
 from .mocap.sim import SimulatedConductor
-from .mocap.wand import WandTracker
+from .mocap.wand import UpAxisDetector, WandTracker
 from .robots.drones import MAX_DRONES, DroneFleet, Sticks
 from .robots.gita import Gita
 from .robots.reachy import DATASETS, Reachy
@@ -44,6 +44,9 @@ STREAM_SILENT_SECONDS = 0.25  # Mocap silence beyond this counts as losing the w
 # belongs somewhere else (another spot, another room): re-centre on the wand.
 PINNED_SECONDS = 3.0
 PINNED_AT = 0.95
+# Nobody conducts from the floor. A drone's markers once passed for the wand,
+# and the centre moved down to them.
+RECENTRE_MIN_HEIGHT = 0.3
 # When waving, the tip travels further than the end in the hand. If the end
 # taken as the butt keeps travelling clearly further, the ends are the wrong
 # way round, which would make pointing aim backwards: swap them.
@@ -78,7 +81,11 @@ class Engine:
         self.reachy.audience = tuple(settings.origin)  # type: ignore[assignment]
         self.drones = DroneFleet(settings)
         self.scene = SceneTracker(up_axis=settings.up_axis)
+        self.scene.expected_wand_length = settings.wand_length
         self.drones.world(self.scene, self._gita_place)
+        # Rooms differ in which way their Motive streams up; each new stream
+        # is checked, so moving between rooms needs no setting changed.
+        self.up_detector = UpAxisDetector()
 
         self.source: NatNetClient | SimulatedConductor | RelayClient | ReplaySource | None = None
         self.log_dir = LOG_DIR
@@ -106,6 +113,7 @@ class Engine:
         self._pending_notes: list[Note] = []
         self._pending_beats: list[Beat] = []
         self.notices: list[str] = []  # For the dashboard to show, then clear.
+        self.settings_changed = False  # Set when the engine changes a setting itself.
         self.recorder = None  # A Recorder, when this session is being recorded.
 
     # Lifecycle.
@@ -180,12 +188,14 @@ class Engine:
         s = self.settings
         self.tracker.up_axis = s.up_axis
         self.tracker.length = s.wand_length
+        self.scene.expected_wand_length = s.wand_length
         self.scene.up_axis = s.up_axis
         self.analyzer.calibration.origin = np.array(s.origin, dtype=float)
         self.analyzer.calibration.forward = np.array(s.forward, dtype=float)
         self.reachy.audience = tuple(s.origin)  # type: ignore[assignment]
         self.tracker.reset()
         self.scene.reset()
+        self.up_detector.reset()  # Check the recording's up axis against its own markers.
 
     def _replay_tick(self) -> None:
         source = self.source
@@ -207,6 +217,7 @@ class Engine:
     def _reset_stream(self) -> None:
         self.frames.clear()
         self.tracker.reset()
+        self.up_detector.reset()
         self.analyzer.reset()
         self.clock = StreamClock()
         self.frame_number = 0
@@ -260,6 +271,16 @@ class Engine:
         self.rigid_bodies = frame.rigid_body_count
         self._frame_times.append(frame.received_at)
         self._last_frame = frame.received_at
+
+        up = self.up_detector.update(frame.markers)
+        if up is not None and up != self.settings.up_axis:
+            was = self.settings.up_axis
+            self.set_up_axis(up, by_hand=False)
+            self.settings_changed = True
+            self.notices.append(
+                f"This room's Motive streams {up.upper()} up (the robots on the floor sit at {up} = 0), "
+                f"so switched from {was.upper()} up"
+            )
 
         # The scene follows the robots, and hands the wand tracker only markers
         # that belong to nothing else, so clutter cannot pass for the wand.
@@ -558,7 +579,8 @@ class Engine:
 
     def _recentre_if_pinned(self, t: float) -> None:
         wand = self.wand
-        pinned = wand.tracked and max(abs(wand.lateral), abs(wand.height), abs(wand.reach)) >= PINNED_AT
+        pinned = (wand.tracked and wand.tip[1] >= RECENTRE_MIN_HEIGHT
+                  and max(abs(wand.lateral), abs(wand.height), abs(wand.reach)) >= PINNED_AT)
         if not pinned:
             self._pinned_since = None
             return
@@ -586,16 +608,21 @@ class Engine:
     def set_wand_length(self, length: float | None) -> None:
         self.tracker.length = length
         self.tracker.reset()
+        self.scene.expected_wand_length = length
         self.settings.wand_length = length
         self.save()
 
-    def set_up_axis(self, axis: str) -> None:
+    def set_up_axis(self, axis: str, by_hand: bool = True) -> None:
         if axis not in ("y", "z"):
             raise ValueError(f"unknown up axis {axis!r}")
+        if by_hand:
+            self.up_detector.decided = axis  # The conductor's choice stands for this stream.
         self.tracker.up_axis = axis
         self.scene.up_axis = axis
         self.scene.reset()
+        self.drones.frame_changed()  # Its tracks and wand heights were in the old frame.
         self.tracker.reset()
+        self.analyzer.reset()
         self.settings.up_axis = axis
         self.save()
 

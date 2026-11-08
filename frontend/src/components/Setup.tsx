@@ -483,6 +483,10 @@ function WandForm({ config, state }: { config: Config; state: Tick }) {
             />
           </div>
         </div>
+        <p className="hint">
+          Set automatically when the stream starts, from the robots lying on the floor (the Kitchen
+          streams Z up, the Dance Studio Y up). Choosing one here keeps it until the stream restarts.
+        </p>
       </div>
     </Panel>
   );

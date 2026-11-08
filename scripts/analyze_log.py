@@ -123,6 +123,25 @@ def main() -> None:
                 print(f"  followed the flown-to height: correlation {corr:.2f}, mean gap {gap:.2f} m")
             print(f"  throttle sent {throttle[up].min():+.0f}..{throttle[up].max():+.0f} "
                   f"(mean |{np.mean(np.abs(throttle[up])):.0f}|); roll/pitch/yaw up to {sideways[up].max():.0f}")
+            # How well it held its spot, by what the controller was doing.
+            off: dict[str, list[float]] = {}
+            for u in units:
+                f = (u or {}).get("formation") or {}
+                if u and u.get("state") == "flight" and f.get("target") and u.get("x") is not None:
+                    gap = float(np.hypot(u["x"] - f["target"][0], u["z"] - f["target"][2]))
+                    off.setdefault(f.get("phase") or "?", []).append(gap)
+            for phase, gaps in off.items():
+                print(f"  {phase}: {len(gaps) / 25:.0f} s, off its spot median {np.median(gaps) * 100:.1f} cm, "
+                      f"90% within {np.percentile(gaps, 90) * 100:.1f} cm, at worst {max(gaps) * 100:.1f} cm")
+            learnt = [u["control"] for u in units if u and u.get("control")]
+            if learnt:
+                last = learnt[-1]
+                f = next((u["formation"] for u in reversed(units) if u and u.get("formation")), {}) or {}
+                heading = f.get("heading")
+                print(f"  controller learnt: heading {'?' if heading is None else f'{heading:.0f}'} deg "
+                      f"(+/- {last['headingSd']:.0f}), {last['gain']:.2f} m/s per stick, roll stick "
+                      f"{'normal' if last['rollSign'] > 0 else 'reversed'}, drift "
+                      f"({last['drift'][0]:+.2f}, {last['drift'][1]:+.2f}) m/s2")
         else:
             print("  never airborne")
         rows.append((name, flight, height, throttle))

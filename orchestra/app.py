@@ -117,6 +117,9 @@ class Hub:
                 engine.tick(now)
                 self._ticks += 1
                 recorder = engine.recorder
+                if engine.settings_changed:
+                    engine.settings_changed = False
+                    self.broadcast_config()
                 while engine.notices:
                     text = engine.notices.pop(0)
                     self.broadcast({"type": "notice", "text": text})

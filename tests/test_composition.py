@@ -219,10 +219,11 @@ def test_legato_sustains_longer_than_staccato(bank):
 
 def test_melody_stays_in_the_chosen_scale(bank):
     sequencer = Sequencer(bank, seed=1)
-    sample = bank.by_role("drones", "tone")[0]
+    sequencer._voices["double"] = None  # Just the tune: here the second voice could share its sound.
     allowed = {(ROOTS["A"] + step) % 12 for step in SCALES["minor pentatonic"]}
     notes = render(sequencer, playing(), 16.0)
-    melody = [n for n in notes if n.voice == "melody"]
+    lead = sample = sequencer._voices["lead"]
+    melody = [n for n in notes if n.sample == lead.id and n.voice == "melody"]  # The tune itself.
     assert melody
     for note in melody:
         midi = midi_from_hz(sample.root_hz * note.rate)
@@ -230,22 +231,105 @@ def test_melody_stays_in_the_chosen_scale(bank):
         assert midi == pytest.approx(round(midi), abs=0.2)
 
 
-def test_grid_is_pulled_onto_the_conductors_beat(bank):
+def conduct_strokes(sequencer, strokes, until, start=100.0, music=None):
+    """Run the sequencer with a conductor striking at the given times (as the
+    detector reports them). Returns the time of every step it played."""
+    from orchestra.conductor.gesture import Beat
+
+    steps, played = [], []
+    original = sequencer._play_step
+
+    def spy(at, music_, step_length):
+        steps.append((at, sequencer.step, sequencer._beat_steps))
+        return original(at, music_, step_length)
+
+    sequencer._play_step = spy
+    pending = sorted(strokes)
+    heard, t = 0, start
+    while t < until:
+        while pending and pending[0] <= t:
+            sequencer.on_beat(Beat(pending.pop(0), 0.15, 1), None)
+            heard += 1
+        bpm = 60.0 / (strokes[1] - strokes[0]) if len(strokes) > 1 else 96.0
+        m = music or Music(playing=heard >= 2, bpm=min(180.0, bpm), dynamics=0.6, density=0.4)
+        played += sequencer.advance(t, m)
+        t += 0.01
+    return steps, played
+
+
+def offsets(steps, strokes, after):
+    """How far the music's nearest beat point is from where each stroke should
+    be heard (the detected time less the lead), in seconds."""
+    from orchestra.conductor.sequencer import STROKE_LEAD
+
+    points = np.array([at for at, step, unit in steps if step % unit == 0])
+    return np.array([points[np.argmin(np.abs(points - (s - STROKE_LEAD)))] - (s - STROKE_LEAD)
+                     for s in strokes if s > after])
+
+
+@pytest.mark.parametrize("bpm, ratio", [(96, 1), (170, 2), (280, 4)])
+def test_the_music_locks_onto_steady_strokes_in_time_half_time_or_quarter_time(bank, bpm, ratio):
+    period = 60.0 / bpm
+    strokes = [101.37 + k * period for k in range(int(12.0 / period))]
     sequencer = Sequencer(bank, seed=1)
-    music = playing()
-    sequencer.advance(100.0, music)
-    grid_before = sequencer.next_time
-    # The hand lands 30 ms after the grid's beat. It stays put while the grid
-    # converges on it, so the correction settles at 30 ms rather than growing.
-    step = 60.0 / music.bpm / 4
-    steps_back = (sequencer.step % 4) or 4
-    hand = grid_before - steps_back * step + 0.03
-    sequencer.on_beat(Beat(hand, 0.1, 2), music)
-    first_correction = sequencer.next_time - grid_before
-    assert 0 < first_correction < 0.03  # One beat only moves it part of the way.
-    for _ in range(8):
-        sequencer.on_beat(Beat(hand, 0.1, 2), music)
-    assert sequencer.next_time - grid_before == pytest.approx(0.03, abs=0.002)
+    steps, _ = conduct_strokes(sequencer, strokes, 113.0)
+    assert sequencer._ratio == ratio
+    assert sequencer.tempo == pytest.approx(bpm / ratio, rel=0.01)
+    assert np.max(np.abs(offsets(steps, strokes, 104.0))) < 0.005  # On every stroke, within 5 ms.
+
+
+def test_the_orchestra_comes_in_on_the_next_stroke_at_the_top_of_a_section(bank):
+    from orchestra.conductor.sequencer import FORM, SECTION_BARS, STROKE_LEAD
+
+    period = 60.0 / 100.0
+    strokes = [101.37 + k * period for k in range(12)]
+    sequencer = Sequencer(bank, seed=1)
+    entered = []
+    original = sequencer._come_in
+    sequencer._come_in = lambda now, p: (entered.append(now), original(now, p))
+    steps, played = conduct_strokes(sequencer, strokes, 107.0)
+    came = entered[0]
+    assert came == pytest.approx(strokes[2], abs=0.02)  # After three steady strokes.
+    first = next(s for s in strokes if s - STROKE_LEAD > came)
+    step = next(step for at, step, unit in steps if abs(at - (first - STROKE_LEAD)) < 0.002)
+    bars = sequencer.steps_per_bar * SECTION_BARS
+    assert step % bars == 0 and FORM[(step // bars) % len(FORM)] == "A"  # The top of a section...
+    # ...and while it waited, only the pads held: no bell or bass ticking against the strokes.
+    waiting = [n for n in played if strokes[1] - 0.05 < n.at < came and n.voice in ("melody", "bass", "pulse")]
+    assert not waiting
+
+
+def test_the_music_follows_a_conductor_who_speeds_up_then_settles_on_their_beat(bank):
+    strokes, t, period = [], 101.37, 60.0 / 90.0
+    while t < 122.0:
+        strokes.append(t)
+        period = max(60.0 / 120.0, period * 0.99)  # From 90 to 120 over about 30 strokes, then held.
+        t += period
+    sequencer = Sequencer(bank, seed=1)
+    steps, _ = conduct_strokes(sequencer, strokes, 122.0)
+    speeding = offsets(steps, [s for s in strokes if s < 116.0], 104.0)
+    assert np.max(np.abs(speeding)) < 0.06  # A little behind while they keep speeding up...
+    assert np.max(np.abs(offsets(steps, strokes, 120.5))) < 0.01  # ...on their beat once they hold.
+    assert sequencer.tempo == pytest.approx(120.0, rel=0.02)
+
+
+def test_without_a_steady_beat_it_comes_in_anyway_at_their_rough_tempo(bank):
+    strokes = [101.0, 101.4, 102.4, 102.7, 103.9]  # Uneven: never steady.
+    sequencer = Sequencer(bank, seed=1)
+    conduct_strokes(sequencer, strokes, 106.0, music=Music(playing=True, bpm=100.0, dynamics=0.6, density=0.4))
+    assert sequencer._entered and not sequencer._locked
+    assert sequencer.tempo == pytest.approx(100.0, rel=0.1)
+
+
+def test_strokes_speeding_into_quarter_time_stay_locked(bank):
+    strokes, t = [], 101.37
+    while t < 116.0:
+        strokes.append(t)
+        t += 60.0 / (200.0 if t < 107.0 else 290.0)  # Half time, then well into quarter time.
+    sequencer = Sequencer(bank, seed=1)
+    steps, _ = conduct_strokes(sequencer, strokes, 116.0)
+    assert sequencer._ratio == 4
+    assert np.median(np.abs(offsets(steps, strokes, 110.0))) < 0.01
 
 
 def test_stall_does_not_fire_a_burst_of_stale_notes(bank):
@@ -268,19 +352,22 @@ def test_the_theme_returns_and_the_band_never_changes(bank, tmp_path):
         tone(tmp_path / "drones" / f"extra{k}.wav", 220.0 * (1 + k / 7), 1.0)
     bank.rescan()
     sequencer = Sequencer(bank, seed=3)
-    bar = 4 * 60.0 / 64.0  # playing() at 120 bpm is heard in half time, at the calm floor.
-    notes = render(sequencer, playing(), 34 * bar)
+    steps = []
+    original = sequencer._play_step
+    sequencer._play_step = lambda at, music, sl: (steps.append((at, sequencer.step)), original(at, music, sl))[1]
+    notes = render(sequencer, playing(), 34 * 4 * 60.0 / 64.0)
     lead = sequencer._voices["lead"]
-    melody = [n for n in notes if n.sample == lead.id]
+    step_at = {round(at, 4): step for at, step in steps}
+    melody = [(step_at[round(n.at, 4)], round(n.rate, 4)) for n in notes if n.sample == lead.id]
     assert melody and sequencer._voices["lead"] is lead  # One sound for the theme, all piece.
-    starts = sorted({n.at for n in notes if n.voice == "texture" and n.attack >= 1.0})  # One pad chord a bar.
 
-    def rhythm(first_bar):
-        a, b = starts[first_bar], starts[first_bar + 2]
-        return [round((n.at - a) / (b - a) * 32) for n in melody if a <= n.at < b - 1e-6]  # In sixteenths.
+    def section(first_bar):
+        return [(step - first_bar * 16, rate) for step, rate in melody if first_bar * 16 <= step < (first_bar + 8) * 16]
 
-    # Bars 24-25 and 28-29 both state the theme, in the last A section.
-    assert rhythm(24) and rhythm(24) == rhythm(28)
+    # The form is A A B A: the last A section (bars 24-31) sings the second
+    # one's melody (bars 8-15) again, note for note; the B section another.
+    assert section(8) and section(8) == section(24)
+    assert section(16) != section(8)
 
 
 def test_faster_conducting_fills_the_music_out_but_keeps_it_calm(bank):
@@ -338,22 +425,31 @@ def test_slow_tempo_is_spacious_with_swelling_pads(kit):
     notes, beat = bar_of(Sequencer(kit, seed=1), 70, density=0.3)
     assert not [n for n in notes if "clap" in n.sample]
     pads = [n for n in notes if "pad" in n.sample]
-    assert pads and all(n.attack >= 1.0 and n.wet > 0.4 for n in pads)
+    # Swelling in, washed in reverb, and each ending as the next chord begins.
+    assert pads and all(n.attack >= 0.3 and n.wet > 0.4 and 0 < n.release <= 0.5 for n in pads)
 
 
-def test_pads_play_the_chords_of_the_key(kit):
+@pytest.mark.parametrize("scale, bass_line", [
+    ("major", ["C", "B", "A", "G", "F", "E", "D", "G"]),  # In C: C - G/B - Am7 - Em/G - Fmaj7 - C/E - Dm7 - Gsus-G.
+    ("minor", ["C", "Bb", "Ab", "G", "Ab", "F", "Bb", "G"]),  # In C minor: a lament, falling to the dominant.
+])
+def test_the_chords_walk_a_bass_line_and_every_pad_note_belongs_to_its_chord(kit, scale, bass_line):
+    names = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
     sequencer = Sequencer(kit, seed=1)
-    sequencer.scale = "minor"
-    notes, beat = bar_of(sequencer, 100, bars=4)
+    sequencer.scale, sequencer.root = scale, "C"
+    notes = render(sequencer, Music(), 8 * 4 * 60.0 / sequencer.tempo)  # The base music, as it plays at rest.
     sample = {s.id: s for s in kit.samples}
-    chords = {}
+    start = min(n.at for n in notes)
+    basses = []
     for n in notes:
+        pitch = round(midi_from_hz(sample[n.sample].root_hz * n.rate)) % 12 if sample[n.sample].root_hz else None
+        bar = int((n.at - start + 0.01) // (4 * (60.0 / sequencer.tempo)))
+        position = (n.at - start + 0.01) % (4 * (60.0 / sequencer.tempo))
         if "pad" in n.sample:
-            bar = int(round((n.at - min(m.at for m in notes)) / (4 * beat)))
-            pitch = round(midi_from_hz(sample[n.sample].root_hz * n.rate)) % 12
-            chords.setdefault(bar, set()).add(pitch)
-    a, c, d, e, f, g, b = 9, 0, 2, 4, 5, 7, 11
-    assert [chords[k] for k in range(4)] == [{a, c, e}, {f, a, c}, {c, e, g}, {g, b, d}]  # Am F C G.
+            assert pitch in sequencer._chord_at(bar, 8 if position > 1.0 else 0).tones
+        if "bass" in n.sample and position < 0.05:
+            basses.append((bar, names[pitch]))
+    assert [name for bar, name in sorted(set(basses))][:8] == bass_line
 
 
 def test_circles_dress_the_music_up_gently_with_a_run_and_a_ripple(kit):

@@ -36,8 +36,8 @@ import numpy as np
 from ..conductor.gesture import WandFeatures
 from ..conductor.score import Music
 from ..config import Settings
-from .formation import (CRIT_SECONDS, D_CRIT, D_SAFE, GITA_RADIUS, PARALLEL_ID_SPACING, Fix, Formation,
-                        Pilot, forward_of, right_of)
+from .control import FlightController
+from .formation import CRIT_SECONDS, D_CRIT, D_SAFE, GITA_RADIUS, Fix, Formation, Pilot, forward_of
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +67,11 @@ HIGH_POWER = 0.6
 COMMAND_TIMEOUT = 0.3  # Seconds a stick command stays valid, as for Gita.
 STICK_RISE = 3.0  # Fraction of full stick per second when speeding up.
 STICK_FALL = 8.0  # And when easing off, which should be quicker.
+# Height mode's controller asks for what the drone should do now, and its model
+# counts on it arriving: easing a throttle reversal in at the rate above added
+# 0.4 s of lag (in simulation, height error 23 cm against 18 at these).
+CONTROL_RISE = 15.0
+CONTROL_FALL = 20.0
 DEAD_ZONE = 0.22  # Fraction of the conducting space that commands nothing.
 
 FLOURISH_SECONDS = 1.8  # How long each drone twirls when a flourish fires.
@@ -131,48 +136,10 @@ HEIGHT_WINDOW = 6.0  # Seconds of tip history that set "bottom" and "top".
 HEIGHT_MIN_SPAN = 0.15  # Metres: a narrower range is a held wand, read as the middle.
 HEIGHT_SMOOTHING = 0.12  # Seconds: follow the gesture's motion, not its jitter.
 HEIGHT_SPEED = 1.0  # m/s the height being flown to may move.
-HEIGHT_KP = 2.5  # Throttle per metre of height error.
-HEIGHT_KD = 0.6  # Throttle per m/s, against the gap in climb rate.
-HEIGHT_DEADBAND_ERROR = 0.04  # Metres: errors past this get at least...
-HEIGHT_MIN_PUSH = 0.4  # ...this much throttle, to clear the drone's dead band.
 HEIGHT_TAKEOFF_SPACING = 0.4  # Metres between drones to take off in Height mode.
 HEIGHT_POWER = 0.6  # Throttle cap in Height mode; the power limit still caps the rest.
-# Holding each drone over its takeoff spot in Height mode, by the mocap. The
-# drones' own position hold drifts (one went 0.6 m in a minute), so once a
-# drone's heading is known, roll and pitch pull it back.
-HOLD_SETTLE = 1.0  # Seconds of steady flight before its heading test.
-# The heading test: a push and the same back, so the drone does not coast off.
-HOLD_TEST_STICK = 0.4  # 0.3 moved one drone 5 cm, no more than its drift.
-HOLD_TEST_STEPS = (("settle", 0.5), ("pitch+", 0.5), ("pitch-", 0.5), ("coast", 0.6),
-                   ("roll+", 0.5), ("roll-", 0.5), ("coast", 0.6))
-HOLD_TEST_MIN_MOVE = 0.05  # Metres the farthest point must reach.
-# These drones coast: a stick sets their acceleration more than their speed,
-# so the hold leans on braking.
-HOLD_KP = 0.9  # Stick per metre off its spot.
-HOLD_KD = 1.1  # Stick per m/s, braking.
-HOLD_MAX = 0.35  # The most stick the hold uses: a correction, never a dash.
-# A drone's own drift is steady (one leaned 10 cm off for 15 s against the
-# hold's pull), so a slow integral takes it out. Capped, so it cannot wind up.
-HOLD_KI = 0.25  # Stick per metre-second off its spot.
-HOLD_I_MAX = 0.15  # The most stick the integral adds.
-HOLD_I_ZONE = 0.3  # Metres: it only gathers this close, not while far off.
-# Before its heading test a drone must have stopped sliding from its takeoff:
-# a slide outweighs the nudges and gives a wrong heading.
-HOLD_STILL_SPEED = 0.06  # m/s.
-HOLD_STILL_WAIT = 4.0  # Seconds to wait for that before testing anyway.
-# Moving away from its spot while held means the heading is wrong: test again.
-HOLD_RETEST = 0.35  # Metres off, and...
-HOLD_RETEST_SPEED = 0.1  # ...still going away this fast (m/s).
-HOLD_RETRIES = 2  # Tests again this many times before giving up the hold.
-HOLD_GRACE = 2.0  # Seconds a new hold has to brake before it is judged.
-# A wrong heading shows sooner than that: the drone moves against the push.
-# (One pushed on a wrong heading went 0.8 m in 2 s.)
-HOLD_AGAINST_SPEED = 0.12  # m/s against the way it is pushed...
-HOLD_AGAINST_SECONDS = 0.4  # ...for this long, while pushed at least...
-HOLD_AGAINST_PUSH = 0.12  # ...this hard: test again at once.
-HOLD_RETRIES_RESET = 10.0  # Seconds of good holding that earn the retries back.
-HOLD_AWAY_SECONDS = 0.6  # Going away this long, past HOLD_RETEST, is proof.
-HOLD_GIVE_UP = 0.6  # Metres off its spot while holding: the heading is wrong; stop pulling.
+# Holding each drone over its spot, and its height, is control.py's work: a
+# model of each drone, learnt as it flies, steers it from the mocap.
 LOST_HOVER_SECONDS = 0.4
 LOST_LAND_SECONDS = 2.5
 DANCE_FADE_BEATS = 8  # Open-loop dances grow in over this, spiralling out from the spot.
@@ -205,6 +172,11 @@ class Sticks:
         caps = (cap, cap, cap, cap if throttle_cap is None else throttle_cap)
         return tuple(int(round(_limit(v, 1.0) * c * 100)) for v, c in zip(self.values(), caps))  # type: ignore[return-value]
 
+    def capped(self, cap: float, throttle_cap: float) -> "Sticks":
+        """Each stick clipped to its limit, not scaled by it."""
+        return Sticks(_limit(self.roll, cap), _limit(self.pitch, cap), _limit(self.yaw, cap),
+                      _limit(self.throttle, throttle_cap))
+
 
 def _limit(value: float, bound: float) -> float:
     if not math.isfinite(value):
@@ -212,9 +184,9 @@ def _limit(value: float, bound: float) -> float:
     return max(-bound, min(bound, value))
 
 
-def _approach(current: float, target: float, dt: float) -> float:
+def _approach(current: float, target: float, dt: float, rise: float = STICK_RISE, fall: float = STICK_FALL) -> float:
     slowing = abs(target) < abs(current) or current * target < 0
-    step = (STICK_FALL if slowing else STICK_RISE) * dt
+    step = (fall if slowing else rise) * dt
     if target > current:
         return min(target, current + step)
     return max(target, current - step)
@@ -242,11 +214,11 @@ class StickGate:
         self._stamp = -math.inf
         self.output = Sticks()
 
-    def step(self, dt: float, now: float) -> Sticks:
+    def step(self, dt: float, now: float, rise: float = STICK_RISE, fall: float = STICK_FALL) -> Sticks:
         self.stale = now - self._stamp > COMMAND_TIMEOUT
         target = Sticks() if self.stale else self._target
         self.output = Sticks(
-            *(_approach(c, t, dt) for c, t in zip(self.output.values(), target.values()))
+            *(_approach(c, t, dt, rise, fall) for c, t in zip(self.output.values(), target.values()))
         )
         return self.output
 
@@ -828,13 +800,6 @@ class DroneFleet:
         self._flips: list[tuple[float, int]] = []
         self._flip_climb: dict[int, float] = {}  # Drone -> until when it climbs to flip height.
         self._flipped: dict[int, float] = {}  # Drone -> when it last flipped.
-        self._against_since: dict[int, float] = {}
-        self._hold_prev: dict[int, tuple[np.ndarray, np.ndarray]] = {}  # (velocity, push) last tick.
-        self._hold_accel: dict[int, np.ndarray] = {}
-        self._test_height: dict[int, float] = {}  # Height held through each heading test.
-        self._slide: dict[int, list] = {}  # Velocities over the step before a nudge.
-        self._hold_started: dict[int, float] = {}
-        self._away_since: dict[int, float] = {}
         self._last_flip = -math.inf
         self._conductor: np.ndarray | None = None
         self._last_now = 0.0
@@ -852,15 +817,11 @@ class DroneFleet:
         low = max(bottom, min(top - 0.1, float(settings.drone_height_min)))
         self.height_range = (low, max(low + 0.1, min(top, float(settings.drone_height_max))))
         self._ride = sum(self.height_range) / 2  # The height flown to, smoothed.
-        # Height mode's position hold, per drone: its spot, and its heading once tested.
+        # Height mode, per drone: its spot and what is known of it, for the
+        # page and the flips (Pilot), and the controller that flies it.
         self._holds: dict[int, Pilot] = {}
-        self._flying_since: dict[int, float] = {}
-        self._hold_far: dict[tuple[int, str], np.ndarray] = {}
-        self._hold_i: dict[int, np.ndarray] = {}  # The hold's integral, per drone.
-        self._retests: dict[int, int] = {}
-        self._still_since: dict[int, float] = {}
-        self._ready_since: dict[int, float] = {}
-        self._hold_dt = 0.0
+        self._pilots: dict[int, FlightController] = {}
+        self._id_height: dict[int, float] = {}  # Height held while it learns its sticks.
         self._tip_history: deque[tuple[float, float]] = deque()
         self.level: float | None = None  # The wand's place in its range, 0..1.
         self._ride_rate = 0.0
@@ -883,6 +844,13 @@ class DroneFleet:
         self.bindings.clear()
         self._binding.clear()
         self.formation.reset()
+
+    def frame_changed(self) -> None:
+        """The mocap now reads the other way up. Heights from before mean
+        something else: mixed with the new ones, a still wand read as sitting at
+        the bottom of its range and sent the drones to the band's floor."""
+        self.scene_changed()
+        self._tip_history.clear()
     # Links.
 
     def _build_sim(self, count: int) -> None:
@@ -1050,6 +1018,11 @@ class DroneFleet:
                 gap = float(np.hypot(spot[0] - gita[0][0], spot[2] - gita[0][2]))
                 if gap < GITA_RADIUS:
                     return f"{name} is {gap:.2f} m from Gita; move it at least {GITA_RADIUS} m away"
+        # Spacing only matters between drones that will both fly. The mocap
+        # also sees drones with no controller plugged in: the Dance Studio had
+        # two parked side by side while one other drone flew.
+        if sum(1 for u in self.units if u.link.status().get("state") == "ready") < 2:
+            return None
         # Height mode only flies each drone straight up and down over its own
         # spot, so neighbours may start closer than drones that dance about.
         spacing = HEIGHT_TAKEOFF_SPACING if self._height_mode else D_SAFE
@@ -1159,8 +1132,9 @@ class DroneFleet:
         lowest = FLIP_MIN_HEIGHT - (FLIP_CLIMB_TO - FLIP_MIN_HEIGHT + 0.5 if climbing else 0.0)
         if float(fix.pos[1]) < lowest:
             return f"only {fix.pos[1]:.2f} m up (it needs {FLIP_MIN_HEIGHT:.1f} m)"
-        if not climbing and float(np.linalg.norm(fix.vel)) > FLIP_STEADY:
-            return f"still moving ({np.linalg.norm(fix.vel):.2f} m/s)"
+        speed = float(np.linalg.norm(self._velocity(unit, now, fix)))
+        if not climbing and speed > FLIP_STEADY:
+            return f"still moving ({speed:.2f} m/s)"
         lands = fix.pos - forward_of(hold.heading) * FLIP_TRAVEL
         for other in self.units:
             if other is unit:
@@ -1175,6 +1149,14 @@ class DroneFleet:
         if conductor is not None and np.hypot(*(conductor - lands)[[0, 2]]) < FLIP_CONDUCTOR:
             return "you are standing behind it"
         return None
+
+    def _velocity(self, unit: DroneUnit, now: float, fix: Fix) -> np.ndarray:
+        """How fast it is going: the flight controller's filtered estimate
+        once it has one, else the mocap's."""
+        pilot = self._pilots.get(unit.index)
+        if pilot is not None and pilot.filter.ready:
+            return pilot.filter.state(now)[1]
+        return fix.vel
 
     def _run_flips(self, now: float) -> None:
         waiting = []
@@ -1191,7 +1173,8 @@ class DroneFleet:
                 unit.flip_until = now + FLIP_SECONDS
                 self._flipped[index] = now
                 self._flip_climb.pop(index, None)
-                self._hold_i[unit.index] = np.zeros(2)
+                # Nothing to learn from a flip, and the filter starts afresh after.
+                self._pilots.setdefault(index, FlightController()).pause(unit.flip_until)
             elif (why.startswith("only") or why.startswith("still moving")) and now < self._flip_climb.get(index, -math.inf):
                 waiting.append((now + 0.1, index))  # Still climbing to flip height, or settling.
             else:
@@ -1253,10 +1236,13 @@ class DroneFleet:
                 del self._binding[index]
             elif now - started > BIND_TIMEOUT:
                 del self._binding[index]
+                # Landing sets its own message; the reason goes after it, or
+                # all anyone sees is "Landing Red" with no why.
+                self.land(index, by_hand=False)
                 self.message = (
-                    f"{COLORS[index]['name']} took off but no tracked drone rose in the mocap; landing it"
+                    f"Landing {COLORS[index]['name']}: it took off but the mocap never saw it rise, "
+                    "so nothing could steer it. Check Motive's up axis and the drone's markers on Setup"
                 )
-                self.land(index)
 
     def _seed_from_scene(self) -> None:
         """Rehearsing with simulated drones in the real room: start each one on
@@ -1423,17 +1409,15 @@ class DroneFleet:
         return Sticks(roll, pitch, yaw, max(-1.0, min(1.0, 0.4 * throttle + climb)))
 
     def _fly_height(self, dt: float, now: float, wand: WandFeatures) -> None:
-        """Height mode: every flying drone holds its spot and flies at the wand
-        tip's height, one to one.
+        """Height mode: every flying drone holds its spot and flies at the
+        height the wand asks for.
 
-        Height is steered straight from the mocap: a drone's altitude is known
-        and the throttle works the same whichever way it faces, so this needs
-        no heading test and no beat, only the wand in view. Sideways, sticks
-        stay centred and each drone holds its place with its own position
-        hold. A drone with no mocap position follows the wand's rise and fall.
+        Each drone is flown by its own FlightController (control.py): a model
+        of how its sticks move it, learnt as it flies, steers it back over its
+        spot and to the height wanted, from the mocap. A drone with no mocap
+        position follows the wand's rise and fall instead.
         """
         self._follow_tip(dt, now, wand)
-        self._hold_dt = dt
         fixes = {u.index: self.fix(u, now) for u in self.units}
         flying = [u for u in self.units if u.link.status().get("state") in FLYING_STATES]
         landing = self._height_hazards(now, flying, fixes)
@@ -1441,264 +1425,71 @@ class DroneFleet:
         for unit in self.units:
             sticks = Sticks()
             fix = fixes.get(unit.index)
-            if unit.flip_until > now:
-                pass  # Mid-backflip: its own manoeuvre, sticks centred.
-            elif unit in flying and unit.index not in landing and unit.link.status().get("state") != "takeoff":
-                if fix is not None and fix.pos is not None:
-                    if fix.age > LOST_HOVER_SECONDS:
-                        sticks = Sticks()  # Lost in the mocap: hold still.
-                    else:
-                        target, rate = self._ride, self._ride_rate
-                        hold = self._holds.get(unit.index)
-                        if hold is not None and hold.phase == "identifying" and unit.index in self._test_height:
-                            # Steady through its heading test: a climb at full
-                            # throttle once swamped the nudges.
-                            target, rate = self._test_height[unit.index], 0.0
-                        elif self._flip_climb.get(unit.index, -math.inf) > now:
-                            target, rate = max(target, FLIP_CLIMB_TO), 0.0  # Up to flip height first.
-                        error = target - float(fix.pos[1])
-                        throttle = HEIGHT_KP * error + HEIGHT_KD * (rate - float(fix.vel[1]))
-                        # Past a small error, push at least hard enough to get
-                        # out of the drone's own dead band.
-                        if abs(error) > HEIGHT_DEADBAND_ERROR:
-                            throttle = math.copysign(max(abs(throttle), HEIGHT_MIN_PUSH), throttle)
-                        test = self._heading_test(unit, fix, now, fixes)
-                        roll, pitch = test if test is not None else self._hold_spot(unit, fix, now)
-                        sticks = Sticks(roll=roll, pitch=pitch, throttle=max(-1.0, min(1.0, throttle)))
-                elif wand.tracked:
-                    sticks = Sticks(throttle=max(-1.0, min(1.0, self._wand_rise / OPEN_LOOP_CLIMB)))
+            pilot = self._pilots.setdefault(unit.index, FlightController()) if unit in flying else None
+            hold = self._holds.setdefault(unit.index, Pilot(unit.index))
+            seen = fix is not None and fix.pos is not None and fix.age <= LOST_HOVER_SECONDS
+            if pilot is not None and seen:
+                pilot.observe(now - fix.age, fix.pos)
+            # Not while its own takeoff runs (it ignores sticks then, and a real
+            # one is not even sent them), nor mid-flip, nor while landing.
+            steerable = (pilot is not None and unit.index not in landing and unit.flip_until <= now
+                         and unit.link.status().get("state") != "takeoff"
+                         and getattr(unit.link, "quiet_until", -math.inf) <= now)
+            if steerable and seen:
+                if hold.home is None:
+                    hold.home = fix.pos.copy()
+                pilot.learn(now)
+                roll, pitch = pilot.sideways(now, hold.home)
+                target, rate = self._ride, self._ride_rate
+                if pilot.phase == "identifying":
+                    # Steady while it learns its sticks: a full-throttle climb
+                    # once swamped what the sticks were doing.
+                    target, rate = self._id_height.setdefault(unit.index, float(fix.pos[1])), 0.0
+                else:
+                    self._id_height.pop(unit.index, None)
+                    if self._flip_climb.get(unit.index, -math.inf) > now:
+                        target, rate = max(target, FLIP_CLIMB_TO), 0.0  # Up to flip height first.
+                sticks = Sticks(roll=roll, pitch=pitch, throttle=pilot.climb(now, target, rate, dt))
+            elif steerable and (fix is None or fix.pos is None) and wand.tracked:
+                sticks = Sticks(throttle=max(-1.0, min(1.0, self._wand_rise / OPEN_LOOP_CLIMB)))
+            # (Seen once but lost in the mocap now: sticks centred, it holds still.)
+            if pilot is not None:
+                self._show(hold, pilot)
             unit.gate.command(sticks, now)
-            # Climbing gets its own, higher cap: height is held inside the band
-            # by the mocap, and at the sideways cap the push was too weak to
-            # clear the drone's dead band.
-            unit.send(unit.gate.step(dt, now).powers(self.power, max(self.power, HEIGHT_POWER)), dt)
+            # The power limit clips here rather than scales: the controller's
+            # model is in the drone's own stick units. Climbing gets its own,
+            # higher limit, to clear the throttle's dead band.
+            out = unit.gate.step(dt, now, CONTROL_RISE, CONTROL_FALL)
+            unit.send(out.capped(self.power, max(self.power, HEIGHT_POWER)).powers(1.0), dt)
+            if pilot is not None:
+                roll, pitch, _, throttle = (v / 100.0 for v in unit.sent)
+                pilot.record(now, roll, pitch, throttle)
 
-    # Height mode's position hold.
+    @staticmethod
+    def _show(hold: Pilot, pilot: FlightController) -> None:
+        """What the controller knows, where the page and the flips look."""
+        hold.phase, hold.status, hold.note = pilot.phase, pilot.status, pilot.note
+        hold.heading = pilot.model.heading if pilot.phase == "flying" else None
+        hold.roll_sign = float(pilot.model.roll_sign)
+
+    # Height mode's spots.
 
     def _track_spots(self, now: float, flying: list[DroneUnit], fixes: dict[int, Fix | None]) -> None:
-        """Each flight tests its heading afresh (a drone may have been picked up
-        and turned). A real drone's spot comes from the cluster matched to it
-        as it rose, never from an older match that a re-capture may have moved."""
+        """Each flight learns its drone afresh (it may have been picked up and
+        turned). A real drone's spot comes from the cluster matched to it as it
+        rose, never from an older match that a re-capture may have moved."""
         for unit in self.units:
-            state = unit.link.status().get("state")
             if unit in flying:
-                if state == "flight":
-                    self._flying_since.setdefault(unit.index, now)
                 continue
-            self._flying_since.pop(unit.index, None)
             hold = self._holds.setdefault(unit.index, Pilot(unit.index))
-            hold.phase, hold.heading, hold.status, hold.id_tries = "waiting", None, "Waiting for takeoff", 0
-            hold.reset_id()
-            self._hold_i[unit.index] = np.zeros(2)
-            self._retests[unit.index] = 0
-            self._still_since.pop(unit.index, None)
+            hold.phase, hold.heading, hold.status = "waiting", None, "Waiting for takeoff"
+            self._pilots.pop(unit.index, None)
+            self._id_height.pop(unit.index, None)
             fix = fixes.get(unit.index)
             if unit.link.kind == "sim" and fix is not None:
                 hold.home = fix.pos.copy()
             elif unit.index not in self._binding:
                 hold.home = None  # Set again when it is matched at takeoff.
-
-    def _heading_test(self, unit: DroneUnit, fix: Fix, now: float,
-                      fixes: dict[int, Fix | None]) -> tuple[float, float] | None:
-        """Roll and pitch for the heading test, or None when it is not running.
-
-        Once per flight: a short push forward then the same back, and the same
-        sideways. The push back cancels the coasting (one firm nudge slid a
-        drone half a metre), and the farthest point reached shows the way the
-        stick pushes it. Height keeps following the wand throughout.
-        """
-        hold = self._holds.setdefault(unit.index, Pilot(unit.index))
-        if hold.home is None:
-            hold.home = fix.pos.copy()
-        if hold.phase == "waiting":
-            since = self._flying_since.get(unit.index)
-            quiet_until = getattr(unit.link, "quiet_until", -math.inf)
-            # Not until it is in steady flight and its takeoff has stopped
-            # ignoring the sticks (they are not even sent until then).
-            if since is None or now - since < HOLD_SETTLE or time.monotonic() < quiet_until + 0.3:
-                return None
-            # And not while it is still sliding from its takeoff (or the last
-            # test): the slide would be read as the nudge.
-            ready = max(since + HOLD_SETTLE, self._ready_since.setdefault(unit.index, now))
-            if float(np.hypot(fix.vel[0], fix.vel[2])) > HOLD_STILL_SPEED:
-                self._still_since.pop(unit.index, None)
-            else:
-                self._still_since.setdefault(unit.index, now)
-            still = self._still_since.get(unit.index)
-            if (still is None or now - still < 0.3) and now - ready < HOLD_STILL_WAIT:
-                hold.status = "Heading test: waiting for it to settle"
-                return None
-            for other, h in self._holds.items():
-                o = fixes.get(other)
-                if (other != unit.index and h.phase == "identifying" and o is not None and o.pos is not None
-                        and np.hypot(*(o.pos - fix.pos)[[0, 2]]) < PARALLEL_ID_SPACING):
-                    return None  # Neighbours close enough to meet go in turn.
-            hold.phase = "identifying"
-            hold.reset_id()
-            hold.id_started = now
-            hold.id_marks = []  # Where each nudge starts: forward's, then sideways'.
-            self._test_height[unit.index] = float(fix.pos[1])
-            self._slide[unit.index] = []
-            self._ready_since.pop(unit.index, None)
-            self._hold_far.pop((unit.index, "far-pitch"), None)
-            self._hold_far.pop((unit.index, "far-roll"), None)
-        if hold.phase != "identifying":
-            return None
-        push = HOLD_TEST_STICK * (1.6 if hold.id_tries else 1.0)
-        step, length = HOLD_TEST_STEPS[hold.id_step]
-        if step == "settle":
-            # Its own slide, measured before any nudge. (Not in the coasts
-            # between: those are the last nudge still carrying it.)
-            self._slide.setdefault(unit.index, []).append(fix.vel[[0, 2]].copy())
-        if now - hold.id_started >= length:
-            hold.id_step += 1
-            hold.id_started = now
-            if hold.id_step == len(HOLD_TEST_STEPS):
-                return self._finish_heading_test(unit, hold, fix)
-            step, _ = HOLD_TEST_STEPS[hold.id_step]
-            if step in ("pitch+", "roll+"):
-                # Where this nudge starts from, and the slide it already had,
-                # averaged over the first pause (one moment's speed is noisy).
-                seen = self._slide.get(unit.index) or [fix.vel[[0, 2]]]
-                hold.id_marks.append((fix.pos.copy(), np.mean(seen, axis=0), now))
-        # The farthest it gets from where each nudge started, less the slide it
-        # already had, which would have carried it on anyway.
-        if hold.id_marks and step != "settle":
-            origin, slide, began = hold.id_marks[-1]
-            moved = (fix.pos - origin)[[0, 2]] - slide * (now - began)
-            # A coast belongs to the nudge before it: the first is forward's.
-            key = "far-pitch" if len(hold.id_marks) == 1 else "far-roll"
-            far = self._hold_far.setdefault((unit.index, key), np.zeros(2))
-            if np.hypot(*moved) > np.hypot(*far):
-                self._hold_far[(unit.index, key)] = moved
-        hold.status = {"settle": "Heading test: holding", "pitch+": "Heading test: forward nudge",
-                       "pitch-": "Heading test: forward nudge", "roll+": "Heading test: sideways nudge",
-                       "roll-": "Heading test: sideways nudge", "coast": "Heading test: holding"}[step]
-        return {"pitch+": (0.0, push), "pitch-": (0.0, -push), "roll+": (push, 0.0),
-                "roll-": (-push, 0.0)}.get(step, (0.0, 0.0))
-
-    def _finish_heading_test(self, unit: DroneUnit, hold: Pilot, fix: Fix) -> tuple[float, float]:
-        name = COLORS[unit.index]["name"]
-        marks = hold.id_marks
-        far_pitch = self._hold_far.pop((unit.index, "far-pitch"), None)
-        far_roll = self._hold_far.pop((unit.index, "far-roll"), None)
-        hold.reset_id()
-        if len(marks) < 2 or far_pitch is None or far_roll is None:
-            failed = "it lost sight of the drone during the heading test"
-        else:
-            forward, sideways = far_pitch, far_roll
-            if min(np.hypot(*forward), np.hypot(*sideways)) < HOLD_TEST_MIN_MOVE:
-                failed = "it barely moved during the heading test"
-            else:
-                heading = math.atan2(forward[0], forward[1])
-                right = right_of(heading)[[0, 2]]
-                along = float(np.dot(sideways / np.hypot(*sideways), right))
-                if abs(along) < 0.5:
-                    failed = "the sideways nudge went neither left nor right of forward"
-                else:
-                    hold.heading = heading
-                    hold.roll_sign = 1.0 if along > 0 else -1.0
-                    hold.throttle_sign = 1.0
-                    hold.phase = "flying"
-                    hold.note = "roll stick reversed on this drone, corrected" if along < 0 else ""
-                    self._hold_i[unit.index] = np.zeros(2)
-                    self._hold_started[unit.index] = self._last_now
-                    self._away_since.pop(unit.index, None)
-                    self._hold_prev.pop(unit.index, None)
-                    self._hold_accel.pop(unit.index, None)
-                    hold.status = "Holding its spot" + (f"; {hold.note}" if hold.note else "")
-                    return 0.0, 0.0
-        if hold.id_tries < HOLD_RETRIES:
-            # Again, a little firmer: a slide or a gust can spoil one test.
-            hold.id_tries += 1
-            hold.phase = "waiting"
-            hold.status = f"Heading test again, firmer ({failed})"
-            return 0.0, 0.0
-        hold.phase = "nohold"
-        hold.status = f"No position hold: {failed}"
-        self.message = f"{name} may drift: {failed}"
-        return 0.0, 0.0
-
-    def _hold_spot(self, unit: DroneUnit, fix: Fix, now: float) -> tuple[float, float]:
-        """Roll and pitch that pull a drone back over its spot."""
-        hold = self._holds.get(unit.index)
-        if hold is None or hold.phase != "flying" or hold.heading is None or hold.home is None:
-            return 0.0, 0.0
-        name = COLORS[unit.index]["name"]
-        off = (hold.home - fix.pos)[[0, 2]]
-        distance = float(np.hypot(*off))
-        # Speed away from its spot: pulled back on a right heading, this is
-        # soon negative; going on away means the heading is wrong.
-        away = -float(np.dot(fix.vel[[0, 2]], off)) / max(distance, 1e-6)
-        # Judged only once the hold has had time to brake whatever slide it
-        # took over, and only if it keeps going away: a moment is not proof.
-        if distance > HOLD_RETEST and away > HOLD_RETEST_SPEED:
-            self._away_since.setdefault(unit.index, now)
-        else:
-            self._away_since.pop(unit.index, None)
-        settled = now - self._hold_started.get(unit.index, now) > HOLD_GRACE
-        going = now - self._away_since.get(unit.index, now) > HOLD_AWAY_SECONDS
-        # A wrong heading shows sooner in which way it speeds up: pushed on the
-        # right heading a drone speeds up along the push (even while it is
-        # still braking out of a slide); on a wrong one, against it. Speed and
-        # push are both measured, so this needs no grace period.
-        vel = fix.vel[[0, 2]]
-        last_vel, last_push = self._hold_prev.get(unit.index, (vel, np.zeros(2)))
-        dt = self._hold_dt
-        if dt > 0:
-            sped = (vel - last_vel) / dt
-            accel = self._hold_accel.get(unit.index, sped)
-            accel = accel + (sped - accel) * min(1.0, dt / 0.15)
-            self._hold_accel[unit.index] = accel
-        else:
-            accel = self._hold_accel.get(unit.index, np.zeros(2))
-        size = float(np.hypot(*last_push))
-        if size > HOLD_AGAINST_PUSH and float(np.dot(accel, last_push / size)) < -0.15 and \
-                float(np.dot(vel, last_push / size)) < -HOLD_AGAINST_SPEED:
-            self._against_since.setdefault(unit.index, now)
-        else:
-            self._against_since.pop(unit.index, None)
-        against = now - self._against_since.get(unit.index, now) > HOLD_AGAINST_SECONDS
-        if now - self._hold_started.get(unit.index, now) > HOLD_RETRIES_RESET:
-            self._retests[unit.index] = 0  # A good long hold earns its retries back.
-        # Far off counts only if it is not already on its way back.
-        if against or (settled and ((distance > HOLD_GIVE_UP and away > 0.0) or going)):
-            self._hold_prev.pop(unit.index, None)
-            self._against_since.pop(unit.index, None)
-            self._hold_i[unit.index] = np.zeros(2)
-            if self._retests.get(unit.index, 0) < HOLD_RETRIES:
-                self._retests[unit.index] = self._retests.get(unit.index, 0) + 1
-                hold.phase, hold.heading, hold.id_tries = "waiting", None, 0
-                hold.status = "Heading test again: it moved away while held"
-                self.message = f"{name}: checking its heading again (it moved away while held)"
-            else:
-                hold.phase = "nohold"
-                hold.status = "No position hold: it kept moving away while held"
-                self.message = f"{name}: stopped holding its spot (it kept moving away)"
-            return 0.0, 0.0
-        integral = self._hold_i.setdefault(unit.index, np.zeros(2))
-        if distance < HOLD_I_ZONE:
-            integral += off * dt
-            size = float(np.hypot(*integral)) * HOLD_KI
-            if size > HOLD_I_MAX:
-                integral *= HOLD_I_MAX / size
-        # No dead band: inside one only the integral acted, with nothing to
-        # brake it, and the drone circled slowly at the band's edge. The
-        # mocap's noise (a millimetre or so) is far below what moves a drone.
-        push = HOLD_KP * off - HOLD_KD * fix.vel[[0, 2]] + HOLD_KI * integral
-        size = float(np.hypot(*push))
-        if size > HOLD_MAX:
-            push *= HOLD_MAX / size
-        self._hold_prev[unit.index] = (vel.copy(), push.copy())
-        # The heading from its test. The mocap's marker fit is no help here:
-        # it flips a drone's yaw by 90-180 degrees when markers swap (that
-        # turned one hold's aim round mid-flight), and these drones hold their
-        # own heading by gyro, since no yaw is ever sent.
-        heading = hold.heading
-        horizontal = np.array((push[0], 0.0, push[1]))
-        roll = hold.roll_sign * float(np.dot(horizontal, right_of(heading)))
-        pitch = float(np.dot(horizontal, forward_of(heading)))
-        return roll, pitch
 
     def wand_level(self, now: float, wand: WandFeatures) -> float | None:
         """Where the tip is in its recent up-and-down range: 0 bottom, 1 top."""
@@ -1830,6 +1621,15 @@ class DroneFleet:
                 "target": None if pilot.target is None else [float(v) for v in pilot.target],
             }
             entry["bound"] = unit.link.kind == "sim" or unit.index in self.bindings
+            pilot_ctl = self._pilots.get(unit.index) if self._height_mode else None
+            # What the controller has learnt of this drone, for recordings.
+            entry["control"] = None if pilot_ctl is None else {
+                "headingSd": math.degrees(pilot_ctl.model.heading_sd),
+                "gain": pilot_ctl.model.gain,
+                "rollSign": pilot_ctl.model.roll_sign,
+                "drift": [float(v) for v in pilot_ctl.model.drift],
+                "climb": [round(float(v), 3) for v in pilot_ctl.climber.theta],
+            }
             drones.append(entry)
         return {
             "kind": self.kind,
