@@ -119,10 +119,12 @@ ID_GOOD_ENOUGH = math.radians(15)  # ...or, after two turns, this well.
 ID_TRIES = 3  # The circle grows each try.
 
 # Holding the spot (on the predicted state).
-PULL = 1.0  # m/s wanted back per metre off.
+PULL = 1.0  # m/s wanted back per metre off...
+CHASE_PULL = 2.0  # ...and following a moving spot: riding on Gita, 1.0 trailed it by 11 cm, 2.0 by 7.
 PULL_SPEED = 0.4  # The most speed wanted back, m/s.
 BRAKE = 3.0  # 1/s: how quickly the speed is brought to what is wanted.
-HOLD_STICK = 0.5  # The most stick the hold uses.
+HOLD_STICK = 0.5  # The most stick the hold uses...
+CHASE_STICK = 0.8  # ...and following something that moves (Gita), which may outpace that.
 UNSURE = math.radians(30)  # A heading this uncertain pulls gently...
 SURE = math.radians(10)  # ...and one this sure pulls fully.
 LOST_MODEL = math.radians(45)  # More uncertain than this: learn the sticks again.
@@ -503,8 +505,6 @@ class FlightController:
         self.paused_until = -math.inf
         self.learn_at = -math.inf
         self.losing_since: float | None = None
-        self.last_distance: float | None = None
-        self.last_watch = 0.0
         self.trim = 0.0
         self.last_rate = 0.0
         self.target_accel = 0.0  # How fast the target's climb rate is changing, smoothed.
@@ -651,8 +651,11 @@ class FlightController:
             p = p + v * h
         return p, v
 
-    def sideways(self, t: float, home: np.ndarray) -> tuple[float, float]:
-        """Roll and pitch for this tick: the first look, or the hold."""
+    def sideways(self, t: float, home: np.ndarray, moving: np.ndarray | None = None,
+                 turning: np.ndarray | None = None) -> tuple[float, float]:
+        """Roll and pitch for this tick: the first look, or the hold. The
+        spot held may be moving (following Gita), at the given velocity and
+        acceleration, along x and z."""
         if not self.filter.ready or t < self.paused_until:
             return 0.0, 0.0
         if self.phase == "waiting":
@@ -661,7 +664,7 @@ class FlightController:
         if self.phase == "identifying":
             return self._identify(t)
         if self.phase == "flying":
-            return self._hold(t, home)
+            return self._hold(t, home, moving, turning)
         return 0.0, 0.0
 
     def _identify(self, t: float) -> tuple[float, float]:
@@ -694,19 +697,26 @@ class FlightController:
         the other models in the bank disagree with it."""
         return math.hypot(self.model.heading_sd, self.side.heading_spread())
 
-    def _hold(self, t: float, home: np.ndarray) -> tuple[float, float]:
+    def _hold(self, t: float, home: np.ndarray, moving: np.ndarray | None = None,
+              turning: np.ndarray | None = None) -> tuple[float, float]:
         p, v = self._predicted(t)
-        off = np.asarray(home, float)[[0, 2]] - p
+        # A moving spot is aimed at where it will be when the stick acts, and
+        # its own speed and acceleration are added to the pull. (Without the
+        # acceleration, a drone riding on Gita round a curve trailed it by 20 cm.)
+        along = np.zeros(2) if moving is None else np.asarray(moving, float)
+        bend = np.zeros(2) if turning is None else np.asarray(turning, float)
+        delay = self.side.delay
+        off = np.asarray(home, float)[[0, 2]] + along * delay + bend * delay ** 2 / 2 - p
         distance = float(np.hypot(*off))
         # Pull back at a speed that grows with the distance, up to a limit,
         # and ask for the acceleration that brings the speed there.
-        want = off * PULL
+        want = off * (PULL if moving is None else CHASE_PULL)
         speed = float(np.hypot(*want))
         if speed > PULL_SPEED:
             want *= PULL_SPEED / speed
-        accel = BRAKE * (want - v)
+        accel = BRAKE * (want + along - v) + bend
         model = self.model
-        self._watch(t, distance)
+        self._watch(t, distance, v, off)
         if model.surprised > WRONG:
             # It keeps missing what the drone does: the sticks are not doing
             # what it thinks. Stop pushing on its say-so and look again.
@@ -726,21 +736,23 @@ class FlightController:
         head_for = v + self.side.lag * (sure * accel - model.drift)
         stick = np.linalg.solve(model.matrix(), head_for)
         size = float(np.hypot(*stick))
-        if size > HOLD_STICK:
-            stick *= HOLD_STICK / size
+        most = HOLD_STICK if moving is None else CHASE_STICK
+        if size > most:
+            stick *= most / size
         return float(stick[0]), float(stick[1])
 
-    def _watch(self, t: float, distance: float) -> None:
-        """A hold that keeps losing ground has a wrong model: look again."""
-        if self.last_distance is not None and distance > LOST_GROUND:
-            going = (distance - self.last_distance) / max(1e-3, t - self.last_watch)
+    def _watch(self, t: float, distance: float, velocity: np.ndarray, off: np.ndarray) -> None:
+        """A hold that keeps flying away from where it is pulled has a wrong
+        model: look again. Judged on its own motion, so a moving spot that
+        outruns it (Gita driving off) is not taken for one."""
+        if distance > LOST_GROUND:
+            going = -float(velocity @ off) / distance
             if going > LOST_GROUND_SPEED:
                 self.losing_since = self.losing_since or t
             else:
                 self.losing_since = None
         else:
             self.losing_since = None
-        self.last_distance, self.last_watch = distance, t
         if self.losing_since is not None and t - self.losing_since > LOST_GROUND_SECONDS:
             self._relearn(t, "Learning its sticks again (it was drifting off)")
 

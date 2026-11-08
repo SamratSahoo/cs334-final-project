@@ -708,6 +708,31 @@ def test_a_quiet_piece_lands_the_drones_it_launched():
     assert all(u.link.state in ("landing", "ready") for u in fleet.units)
 
 
+def test_a_drone_as_near_gita_as_in_the_recording_takes_off():
+    """Regression (session 20261108-022151): Red, 0.58 m from Gita, was
+    refused under a 0.8 m keep-out and never flew. 0.5 m is near enough."""
+    fleet = DroneFleet(Settings(drone_count=1))
+    fleet.set_mode("wand")
+    fleet.world(None, lambda: (np.array((fleet.units[0].link.x + 0.58, 0.3, SIM_ROW_Z)), 0.5))
+    conduct(fleet, 3.0)
+    assert fleet.units[0].link.state in ("takeoff", "flight")
+
+
+def test_a_drone_kept_down_by_gita_says_so_once_and_goes_when_gita_moves_off():
+    """Regression: conducting tried once, as the music started, and a drone
+    refused then stayed down however long the conductor went on."""
+    fleet = DroneFleet(Settings(drone_count=1))
+    fleet.set_mode("wand")
+    gita = {"x": fleet.units[0].link.x + 0.35}
+    fleet.world(None, lambda: (np.array((gita["x"], 0.3, SIM_ROW_Z)), 0.5))
+    t = conduct(fleet, 4.0)
+    assert fleet.units[0].link.state == "ready"
+    assert len(fleet.notices) == 1 and "from Gita" in fleet.notices[0]  # Once, not every second.
+    gita["x"] += 0.4  # Gita drives off.
+    conduct(fleet, 1.5, start=t)
+    assert fleet.units[0].link.state in ("takeoff", "flight")
+
+
 def test_a_drone_landed_by_hand_mid_piece_stays_down():
     fleet = DroneFleet(Settings(drone_count=2))
     fleet.set_mode("wand")

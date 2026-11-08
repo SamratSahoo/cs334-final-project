@@ -199,13 +199,16 @@ export function GitaPanel() {
               options={[
                 { value: "dance", label: "Dance" },
                 { value: "steer", label: "Steer" },
+                { value: "point", label: "Point" },
               ]}
               onChange={(style) => live.send({ type: "gita.style", style })}
             />
             <p className="hint">
               {gita.style === "dance"
                 ? "Sways on the spot in time with the music, and more when its section leads."
-                : "Push the wand out to drive forward, pull back to reverse, move it right or left to turn."}
+                : gita.style === "point"
+                  ? "Point the wand at the floor: Gita drives to that spot. Point above level and it carries on to the last one."
+                  : "Push the wand out to drive forward, pull back to reverse, move it right or left to turn."}
             </p>
           </>
         ) : (
@@ -221,8 +224,9 @@ export function GitaPanel() {
               <p className="hint">
                 {teleopActive ? (
                   <>
-                    Hold the stick or <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd>. Let go to
-                    stop.
+                    {gita.keyed && "Riding on Gita: the drones follow it. "}
+                    Hold the arrow keys, <kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> or the
+                    stick. Let go to stop.
                   </>
                 ) : (
                   "Choose Teleop to drive."
