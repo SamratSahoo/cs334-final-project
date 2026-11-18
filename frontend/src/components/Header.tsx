@@ -4,10 +4,11 @@ import { live, useLive } from "../live";
 import type { Tick } from "../types";
 import { StatusIcon, type Level } from "./ui";
 
-export type Page = "perform" | "setup" | "sounds";
+export type Page = "perform" | "spells" | "setup" | "sounds";
 
 const PAGES: { id: Page; label: string }[] = [
   { id: "perform", label: "Perform" },
+  { id: "spells", label: "Spells" },
   { id: "setup", label: "Setup" },
   { id: "sounds", label: "Sounds" },
 ];

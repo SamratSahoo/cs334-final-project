@@ -45,6 +45,68 @@ to change the piece.
 Twisting the wand does nothing, and cannot: rotation around the line through two
 markers leaves both where they are.
 
+## Spells: two casters and a camera
+
+The **Spells** tab is the casters' screen (press **Full screen** for a TV or
+projector). A webcam watches two casters; each holds a wand, a plain straight
+stick. The page finds each stick in the picture, follows its tip, and when a
+caster draws a shape in the air and holds still, reads the shape. Spells cast
+by both casters within a few seconds of each other combine. The drones do not
+move yet: each result says what the drone *will* do.
+
+- **Leviosa** (both twirl) wakes the drone.
+- **Horizontal line** (+10 mana), **vertical line** (+10), **triangle** (+20)
+  and **circle** (+40) gather mana. Two different spells together are a duet
+  (×1.25), the same spell a harmony (×1.5), and the same spell finished within
+  0.75 s of each other is in sync (×2). Mana stops at 100.
+- With 100 mana, both casters draw the **square** (hoop 1), then the
+  **heart** (hoop 2), then the **star** (hoop 3).
+
+The **Spellbook** view shows how to draw every shape, what each pair of
+spells makes, and how mana adds up. Change the spells, combinations and
+numbers in `frontend/src/spells/spellbook.ts`.
+
+How the camera finds a wand (`frontend/src/spells/vision/`): it looks for
+thin, straight bars that are darker or lighter than both their sides (an
+edge, like a sleeve against a wall, is not), and ignores lines that belong to
+the room. Each caster's side of the picture can hold several stick-like
+things at once (a wand, but also a lanyard, a shirt stripe, a strap), and each
+is followed on its own. The caster's **wand is the one that has been waved**:
+moved briskly and across most of its own length, which a swinging lanyard or a
+swaying body does not do. Drawing a recognisable spell counts as waving too. Until a
+stick has been waved, the caster has no wand in view, and nothing is drawn or
+cast for them; so casters raise the wand and give it a quick wave. A stroke
+only casts if the wand was seen through most of it without jumping.
+
+Caster 1 is the left of the (mirrored) picture, Caster 2 the right. With
+**Stick + body** in Settings, MediaPipe body tracking also finds each person,
+so a wand must start at their hand; it needs
+`frontend/public/assets/vision/pose_landmarker_full.task` (or an internet
+connection). With no camera, draw on the picture with the mouse.
+
+Settings has **Show what the wand finder sees**: yellow dots are thin bars,
+cyan lines are stick candidates, dashed lines are sticks being followed that
+have not been waved.
+
+To tune it for a room, record what the camera sees: Settings > **Record a 20 s
+test clip** saves a video to Downloads. Then
+
+```bash
+cd frontend
+npm run clip -- ~/Downloads/wand-clip-<time>.webm
+```
+
+replays it through the same wand finder (stick-only mode), prints every
+stroke and what it read as, how often each caster's wand switched to a
+different stick, and writes `<clip>-tracked.mp4` showing what was tracked. It
+needs ffmpeg (`brew install ffmpeg`).
+
+`cd frontend && npm test` checks the shape reader, the game rules and the wand
+finder on a synthetic camera feed; `npm run test:vision` runs all ten feeds,
+including rooms with stripes, lanyards and fingers, wands lowered out of
+sight, and casters with empty hands. None of this has been tried with a real
+camera yet.
+
 ## Your sounds
 
 The music is made only from the drones' and Gita's own recordings. To cut new
@@ -285,6 +347,7 @@ orchestra/
   engine.py             The main loop
   app.py                Web server and commands
 frontend/src/           The dashboard page
+frontend/src/spells/    Spells: shapes, game rules, camera wand tracking
 scripts/
   gita_probe.sh         Run on the robodorm computer
   import_clips.py       Cut recordings into hits, tones and textures

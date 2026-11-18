@@ -9,6 +9,7 @@ import { ReachyPanel } from "./components/ReachyPanel";
 import { Score } from "./components/Score";
 import { Setup } from "./components/Setup";
 import { Sounds } from "./components/Sounds";
+import { Spells } from "./components/Spells";
 import { Stage } from "./components/Stage";
 import { live, useLive } from "./live";
 
@@ -96,6 +97,7 @@ export function App() {
       <div className={`workspace ${replays ? "with-sidebar" : ""}`}>
         {replays && <ReplaySidebar onClose={() => toggleReplays(false)} />}
         {page === "perform" && <Perform />}
+        {page === "spells" && <Spells />}
         {page === "setup" && <Setup />}
         {page === "sounds" && <Sounds />}
       </div>

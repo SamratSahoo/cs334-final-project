@@ -67,6 +67,7 @@ select {
 .app {
   display: grid;
   grid-template-rows: auto auto 1fr;
+  grid-template-columns: minmax(0, 1fr); /* A crowded header wraps rather than widening the page. */
   height: 100%;
 }
 
@@ -113,7 +114,10 @@ select {
 
 .pills {
   display: flex;
-  gap: 16px;
+  flex-wrap: wrap; /* On a narrow screen the status pills share two lines. */
+  justify-content: flex-end;
+  gap: 2px 16px;
+  min-width: 0;
   margin-left: auto;
   align-items: center;
 }
@@ -1234,4 +1238,835 @@ kbd {
 .replay-confirm .button {
   padding: 4px 8px;
   font-size: 12px;
+}
+
+/* Spells: the casters' screen. The two casters' colours are a blue and an
+   orange, a pair that stays distinct for colour-blind viewers; a number
+   always goes with the colour. Mana is violet, turning gold when full. */
+
+:root {
+  --caster-1: #58a9f2;
+  --caster-2: #f09a4a;
+  --mana: #8f7cf7;
+  --mana-full: #f2cd78;
+  --spell-good: #f2cd78;
+  --spell-bad: #e86b5f;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.mono {
+  font-family: var(--mono);
+}
+
+.spells {
+  --chrome: 170px; /* Height taken by everything above the camera picture. */
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  background: var(--plane);
+}
+
+.spells:fullscreen {
+  --chrome: 96px;
+  overflow-y: auto;
+  padding: 14px;
+}
+
+.spells-bar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.spells-actions {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.spells-body {
+  position: relative;
+  min-height: 0;
+}
+
+/* Hoops, mana and the drone's state. */
+
+.hud {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.hoops {
+  display: flex;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.hoop {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px 3px 4px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.hoop .glyph-line {
+  stroke: var(--muted);
+}
+
+.hoop.current {
+  border-color: var(--mana-full);
+  color: var(--ink);
+}
+
+.hoop.current .glyph-line {
+  stroke: var(--mana-full);
+}
+
+.hoop.cleared {
+  color: var(--ink-2);
+  background: var(--raised);
+}
+
+.mana {
+  display: grid;
+  gap: 4px;
+  width: min(320px, 40vw);
+}
+
+.mana-head {
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.mana-head b {
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.mana-max {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.mana-track {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--raised);
+  overflow: hidden;
+}
+
+.mana-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--mana);
+  transition: width 0.6s ease;
+}
+
+.mana.full .mana-fill {
+  background: var(--mana-full);
+  box-shadow: 0 0 14px var(--mana-full);
+}
+
+.drone-state {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--ink-2);
+  font-size: 13px;
+}
+
+.drone-state.phase-asleep {
+  color: var(--muted);
+}
+
+.drone-state.phase-won {
+  color: var(--mana-full);
+  font-weight: 600;
+}
+
+/* Camera picture and the column beside it. */
+
+.cast-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 10px;
+  align-items: start;
+}
+
+@media (max-width: 980px) {
+  .cast-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.cast-stage {
+  position: relative;
+  width: min(100%, calc((100vh - var(--chrome)) * 16 / 9));
+  justify-self: center;
+  aspect-ratio: 16 / 9;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: #0f1012;
+}
+
+.cast-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.cast-result {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+  max-width: calc(100% - 28px);
+  padding: 10px 18px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: rgba(14, 14, 16, 0.86);
+  text-align: center;
+  pointer-events: none;
+  animation: cast-in 0.25s ease-out, cast-out 0.6s ease-in 3.4s forwards;
+}
+
+.cast-result.kind-perform.team-harmony,
+.cast-result.kind-goal,
+.cast-result.kind-victory,
+.cast-result.kind-leviosa {
+  border-color: var(--mana-full);
+  box-shadow: 0 0 24px rgba(242, 205, 120, 0.25);
+}
+
+.cast-result.kind-fizzle {
+  border-color: var(--line-strong);
+}
+
+.cast-result-glyphs {
+  display: flex;
+  gap: 6px;
+}
+
+.cast-result-title {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.cast-result.kind-fizzle .cast-result-title {
+  color: var(--ink-2);
+  font-size: 18px;
+}
+
+.cast-result-detail {
+  color: var(--ink-2);
+  font-size: 14px;
+}
+
+.cast-result-drone {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+@keyframes cast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -8px);
+  }
+}
+
+@keyframes cast-out {
+  to {
+    opacity: 0;
+  }
+}
+
+.cast-side {
+  display: grid;
+  gap: 10px;
+}
+
+.caster-card,
+.cast-log,
+.cast-legend {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.caster-card {
+  border-top: 3px solid var(--caster-color);
+}
+
+.caster-card.c1,
+.caster-glyph.c1,
+.caster-chip.c1 {
+  --caster-color: var(--caster-1);
+}
+
+.caster-card.c2,
+.caster-glyph.c2,
+.caster-chip.c2 {
+  --caster-color: var(--caster-2);
+}
+
+.caster-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.caster-head h3 {
+  font-size: 14px;
+}
+
+.caster-head .status {
+  margin-left: auto;
+  font-size: 12px;
+}
+
+.caster-chip {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--caster-color);
+  color: #111;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.caster-glyph .glyph-line {
+  stroke: var(--caster-color);
+}
+
+.caster-last {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+}
+
+.caster-spell {
+  font-weight: 600;
+}
+
+.caster-unknown {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  background: var(--raised);
+  color: var(--spell-bad);
+  font-weight: 700;
+}
+
+.caster-waiting {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--raised);
+  overflow: hidden;
+  font-size: 12px;
+}
+
+.caster-waiting span {
+  position: relative;
+  z-index: 1;
+}
+
+.caster-waiting-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: color-mix(in srgb, var(--caster-color) 30%, transparent);
+  transition: width 0.12s linear;
+}
+
+.cast-log h3 {
+  font-size: 13px;
+}
+
+.cast-log ol {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.log-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.log-item.kind-fizzle {
+  color: var(--muted);
+}
+
+.log-glyphs {
+  display: flex;
+  gap: 2px;
+}
+
+.log-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.log-mana {
+  color: var(--mana);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.cast-legend {
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cast-legend:hover {
+  border-color: var(--line-strong);
+}
+
+.legend-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.legend-mana {
+  margin-left: auto;
+  color: var(--mana);
+  font-variant-numeric: tabular-nums;
+}
+
+.legend-more {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* Glyphs: a spell's shape, optionally drawing itself. */
+
+.glyph {
+  flex: none;
+  overflow: visible;
+}
+
+.glyph-line,
+.glyph-ghost {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.glyph-ghost {
+  stroke: var(--line-strong);
+}
+
+.glyph.animated .glyph-line {
+  stroke: var(--mana-full);
+  stroke-dasharray: 1;
+  animation: glyph-draw var(--draw-seconds, 2.6s) linear infinite;
+}
+
+.glyph-start {
+  fill: var(--mana-full);
+  opacity: 0.45;
+}
+
+.glyph-pen {
+  fill: #fff;
+}
+
+@keyframes glyph-draw {
+  0% {
+    stroke-dashoffset: 1;
+  }
+  80%,
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glyph.animated .glyph-line {
+    animation: none;
+  }
+  .glyph-pen {
+    display: none;
+  }
+  .cast-result {
+    animation: cast-out 0.6s ease-in 3.4s forwards;
+  }
+}
+
+/* Settings drawer. */
+
+.cast-settings {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 5;
+  width: min(360px, 100%);
+  max-height: calc(100vh - var(--chrome) + 40px);
+  overflow-y: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+
+.cast-settings h4 {
+  margin: 4px 0 -4px;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.cast-settings select.grow {
+  min-width: 0;
+}
+
+/* The spellbook. */
+
+.spellbook {
+  display: grid;
+  gap: 14px;
+  max-width: 1180px;
+  margin: 0 auto;
+}
+
+.book-section {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.book-section h3 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 15px;
+}
+
+.book-tag {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--raised);
+  color: var(--mana);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+}
+
+.steps li {
+  position: relative;
+  padding: 10px 12px 10px 40px;
+  border-radius: 8px;
+  background: var(--raised);
+  color: var(--ink-2);
+  counter-increment: step;
+}
+
+.steps li::before {
+  content: counter(step);
+  position: absolute;
+  left: 10px;
+  top: 9px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--mana);
+  color: #111;
+  font-weight: 700;
+  font-size: 12px;
+}
+
+.steps b {
+  color: var(--ink);
+}
+
+@media (max-width: 900px) {
+  .steps {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.spell-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 10px;
+}
+
+.spell-cards.one {
+  grid-template-columns: minmax(0, 520px);
+}
+
+.spell-card {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--raised);
+}
+
+.spell-card .glyph {
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--plane);
+}
+
+.spell-card-text {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.spell-card h4 {
+  font-size: 15px;
+}
+
+.spell-alias {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.spell-note {
+  color: var(--mana);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.spell-card p,
+.combo-detail p {
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.spell-card .label,
+.combo-detail .label,
+.drone-state .label {
+  margin-right: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.teamwork {
+  display: grid;
+  gap: 4px;
+}
+
+.teamwork-row {
+  display: grid;
+  grid-template-columns: 90px 1fr 60px;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--raised);
+  color: var(--ink-2);
+}
+
+.teamwork-row b {
+  color: var(--ink);
+}
+
+.teamwork-x {
+  text-align: right;
+  color: var(--mana);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.teamwork-row.sync .teamwork-x {
+  color: var(--mana-full);
+}
+
+.combo-title {
+  margin-top: 6px;
+}
+
+.combo {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 260px;
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 900px) {
+  .combo {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.combo-grid {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 4px;
+  table-layout: fixed;
+}
+
+.combo-grid th {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.combo-grid thead th {
+  vertical-align: bottom;
+}
+
+.combo-grid th .glyph {
+  display: block;
+  margin: 0 auto 2px;
+}
+
+.combo-grid tbody th {
+  width: 78px;
+}
+
+.combo-axis {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.combo-cell {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  min-height: 54px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.combo-cell.harmony {
+  border-color: color-mix(in srgb, var(--mana-full) 45%, var(--line));
+}
+
+.combo-cell:hover {
+  border-color: var(--muted);
+}
+
+.combo-cell.picked {
+  border-color: var(--mana-full);
+  box-shadow: inset 0 0 0 1px var(--mana-full);
+}
+
+.combo-name {
+  font-weight: 600;
+}
+
+.combo-mana {
+  color: var(--mana);
+  font-variant-numeric: tabular-nums;
+}
+
+.combo-detail {
+  display: grid;
+  gap: 6px;
+  padding: 12px;
+  border-radius: 8px;
+  background: var(--raised);
+}
+
+.combo-detail-glyphs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+}
+
+.combo-detail h4 {
+  font-size: 16px;
+}
+
+.combo-kind {
+  color: var(--mana) !important;
+}
+
+.tips {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--ink-2);
+}
+
+.cast-settings code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-2);
 }
