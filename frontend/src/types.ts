@@ -1,7 +1,24 @@
 // Mirrors the backend's snapshot() and config() messages.
 
 export type Mode = "off" | "teleop" | "wand";
+// The drones also fly the Spells page's game.
+export type DroneMode = Mode | "spells";
 export type Vec3 = [number, number, number];
+
+// A rigid body from Motive, in the room frame (Y up, metres).
+export interface RigidBodyPose {
+  id: number; // Motive's Streaming ID.
+  t: number; // When it was captured, on the tick's "t" clock (seconds).
+  p: Vec3;
+  q: [number, number, number, number]; // Orientation, x y z w.
+  tracked: boolean;
+  // The shape its markers make, from the most seen at once: whether they lie
+  // in a line (a wand), or null when not known (fewer than three seen, or
+  // Motive not streaming labeled markers).
+  line?: boolean | null;
+  markers?: number;
+  length?: number | null; // Metres along that line.
+}
 
 export interface Tick {
   t: number;
@@ -9,6 +26,8 @@ export interface Tick {
   flourish: boolean;
   circling: boolean; // The wand is tracing circles: backflips, and the music dresses up.
   followGita: boolean; // Switched by a stab: the wand steers Gita, and the drones ride on it.
+  // Reachy's voice (the Spells page's tutorial): speaking now, through Reachy or the laptop, how long left.
+  speech: { speaking: boolean; via: "reachy" | "laptop" | ""; left: number; what: string; error: string };
   mocap: {
     source: "sim" | "natnet" | "relay" | "replay";
     fps: number;
@@ -17,6 +36,7 @@ export interface Tick {
     dropped: number;
     jitterMs: number;
     rigidBodies: number;
+    bodies: RigidBodyPose[]; // Rigid bodies seen in the last 2 s (the Spells page's wands).
     wandLength: number | null;
     serverIp: string;
     multicast: boolean;
@@ -187,6 +207,7 @@ export interface Drone {
   sticks: { roll: number; pitch: number; yaw: number; throttle: number };
   twirling: boolean;
   bound: boolean; // Matched to a cluster of mocap markers (always, when simulated).
+  body: number | null; // The rigid body in Motive it is followed by (set by hand, or found as it rose).
   tracked?: boolean;
   formation: {
     phase: "waiting" | "queued" | "identifying" | "flying";
@@ -202,7 +223,19 @@ export interface Drone {
 
 export interface Drones {
   kind: "sim" | "usb";
-  mode: Mode;
+  mode: DroneMode;
+  // The Spells page's drone: which, its state, the motion it flies and the one next.
+  bodyPins: (number | null)[]; // Each drone's rigid body, set by hand (by index); null: found as it rises.
+  spells: {
+    drone: string | null;
+    battery: number | null; // Percent, as it last reported.
+    seen: boolean; // The mocap sees it (else it hovers on its own, and spells wait).
+    state: string | null;
+    doing: string;
+    next: string;
+    status: string;
+    note: string;
+  };
   style: "dance" | "follow" | "formation";
   pattern: "hover" | "carousel" | "weave" | "helix";
   dance: "carousel" | "weave" | "helix";

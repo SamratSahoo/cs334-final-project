@@ -314,7 +314,7 @@ def fake_library(monkeypatch):
     system = types.ModuleType("codrone_edu.system")
     drone.Drone = FakeDrone
     system.ModeFlight = FakeModeFlight
-    system.FlightEvent = Enum("FlightEvent", {"FlipRear": 0x15, "FlipFront": 0x14})
+    system.FlightEvent = Enum("FlightEvent", {"FlipFront": 0x14, "FlipRear": 0x15, "FlipLeft": 0x16, "FlipRight": 0x17})
     monkeypatch.setitem(sys.modules, "codrone_edu", package)
     monkeypatch.setitem(sys.modules, "codrone_edu.drone", drone)
     monkeypatch.setitem(sys.modules, "codrone_edu.system", system)
@@ -1306,3 +1306,33 @@ def test_holding_through_slides_and_shoves_never_mistakes_braking_for_a_wrong_he
     t = fly_for(fleet, link, t, 20.0, breeze=0.02, each=shove)
     assert phases == {"flying"}  # Never sent back to learn its sticks again.
     assert math.hypot(link.x - home[0], link.z - home[1]) < 0.05
+
+
+def test_the_real_link_sends_a_side_flip_when_asked(fake_library):
+    link = UsbDrone("/dev/a", 0)
+    try:
+        wait_for(lambda: link.state == "ready")
+        link.takeoff()
+        wait_for(lambda: link.state == "flight")
+        drone = fake_library.instances[-1]
+        link.flip("right")
+        wait_for(lambda: "flip" in drone.names())
+        assert ("flip", "FlipRight") in drone.calls
+    finally:
+        link.close()
+        link.join(2)
+
+
+def test_reachys_motor_board_is_never_taken_for_a_drone_controller(monkeypatch):
+    """2026-11-29: Reachy Mini Lite's board (1a86:55d3) shares a vendor id with
+    CoDrone controllers. The dashboard opened it as one and held it, so Reachy's
+    daemon could not reach its motors ("Invalid argument")."""
+    from types import SimpleNamespace
+
+    ports = [
+        SimpleNamespace(device="/dev/cu.usbmodem5B7B0101971", vid=0x1A86, pid=0x55D3),  # Reachy Mini Lite.
+        SimpleNamespace(device="/dev/cu.usbmodem395A376531341", vid=0x0483, pid=0x5740),  # A CoDrone EDU controller.
+        SimpleNamespace(device="/dev/cu.usbserial-1", vid=0x1A86, pid=0x7523),  # Some other 1a86 serial chip.
+    ]
+    monkeypatch.setattr("serial.tools.list_ports.comports", lambda: ports)
+    assert drones_module.find_controllers() == ["/dev/cu.usbmodem395A376531341", "/dev/cu.usbserial-1"]

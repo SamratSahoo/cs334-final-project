@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { live, useLive } from "../live";
-import type { Drone, Drones, Mode } from "../types";
+import type { Drone, Drones, DroneMode } from "../types";
 import { Joystick } from "./GitaPanel";
 import { Confirm, Panel, Segmented, Slider, Status, type Level } from "./ui";
 
@@ -284,7 +284,7 @@ export function DronePanel() {
   const anyFlying = drones.drones.some((d) => FLYING.has(d.state));
   const anyReady = drones.drones.some((d) => d.ok && d.state === "ready");
 
-  const chooseMode = (mode: Mode) => {
+  const chooseMode = (mode: DroneMode) => {
     if (mode === "wand" && real) setConfirming("wand");
     else live.send({ type: "drones.mode", mode });
   };
@@ -362,9 +362,17 @@ export function DronePanel() {
             { value: "off", label: "Off" },
             { value: "teleop", label: "Teleop", disabled: stopped },
             { value: "wand", label: "Wand", disabled: stopped },
+            { value: "spells", label: "Spells", disabled: stopped },
           ]}
           onChange={chooseMode}
         />
+        {drones.mode === "spells" && (
+          <p className="hint">
+            The Spells page flies {drones.spells.drone ?? "a drone"}: Leviosa takes it off, each spell flies its motion, and
+            it lands when the game ends.
+            {drones.spells.doing ? ` Now: ${drones.spells.doing}.` : ""}
+          </p>
+        )}
 
         {drones.mode === "wand" && (
           <>

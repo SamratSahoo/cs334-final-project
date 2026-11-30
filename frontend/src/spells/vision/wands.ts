@@ -8,10 +8,12 @@
 // "tentative" until it has been seen in most of the next few frames, at a
 // steady length and with the same look (darker or lighter than its
 // surroundings, the same width). Of the confirmed ones, the caster's wand is
-// the one that has been waved: moved faster than a lanyard swings or a
-// person sways. It stays the wand, even when held still, until it is lost or
-// something else is clearly being waved instead. Only that wand is shown and
-// can cast; until one is waved, the caster has no wand in view.
+// one that has been waved: moved faster than a lanyard swings or a person
+// sways. Of several, the most prominent (the clearest and longest: a wand
+// stands out more than a crease in a sleeve or between fingers). It stays the
+// wand, even when held still, until it is lost or something clearly more
+// wand-like is being waved instead. Only that wand is shown and can cast;
+// until one is waved, the caster has no wand in view.
 //
 // Which stick is whose: with body tracking, the stick that starts at that
 // person's hand; without it, Caster 1 picks up sticks on the left half of the
@@ -20,7 +22,8 @@
 // tracking, the end that swings further (a wand turns about its grip).
 
 import { bounds, dist, OneEuro, type Pt } from "../geometry";
-import { recognize, type Recognition } from "../recognize";
+import type { Recognition } from "../recognize";
+import { median5, NEAR_STOP, nearStops, read } from "../strokes";
 import type { Segment } from "./sticks";
 
 export interface Hand {
@@ -32,7 +35,17 @@ export interface Hand {
 export interface Anchor {
   hands: Hand[];
   scale: number; // Shoulder width.
+  centre?: Pt; // Between the shoulders.
 }
+
+const HAND_SEEN = 0.4; // Body tracking's confidence in a hand that counts as seen.
+// How far a wand's grip may be from where body tracking puts the hand, in
+// shoulder widths. Its point is at the back of the hand, and close to the
+// camera a hand is large (or half out of the picture, and placed roughly).
+const REACH = 0.9;
+// With the person found but neither hand placed, a new wand must be this near
+// them (shoulder widths from between the shoulders), and nearer than anyone else.
+const AROUND = 1.5;
 
 export interface TrackSettings {
   startSpeed: number; // Stick lengths a second that start a stroke.
@@ -85,13 +98,31 @@ const SETTLE_MS = 250; // A wand must be confirmed this long before it can start
 const TRAIL_MS = 1200;
 const SPEED_WINDOW_MS = 150; // Speed is measured over this long, so jitter averages out.
 const HOLD_MS = 5000; // A wand resting longer than this may fade into the background.
-const LINE_MIN = 1.1; // Shortest line spell, in stick lengths.
-const LINE_SPEED = 3; // A line spell's top speed, in stick lengths a second.
-const NEAR_STOP = 1.6; // Under this many times the resting speed counts as a near-stop.
 const PER_CASTER = 8; // Stick-like things followed at once on each caster's side.
 const PACE_WINDOW_MS = 200; // Movement is judged over this long: a real wave keeps going.
 const ACTIVITY_SECONDS = 6; // How long a burst of waving is remembered.
 const SWEEP_MS = 1500; // Waving must carry the stick most of its length within this long.
+const PART_SEEN = 0.4; // A followed stick seen shorter than this share of itself is something else.
+const FAINTER = 0.45; // Or this much fainter than it has looked.
+const STRONG_CONTRAST = 22; // A stick this clear and long is believed after a few frames.
+const STRONG_LENGTH = 0.15; // (Share of the frame height.)
+const SWITCH = 1.6; // How much more prominent a waved stick must be to take over a moving wand.
+const SETTLE_FOR = 0.4; // A new wand must be at least this prominent, next to the wand a moment ago,
+const PEAK_SECONDS = 3; // which is forgotten over a few seconds.
+const SHOWN_MS = 150; // A wand unseen longer than this is not shown (and may be replaced).
+// The widest a wand can be. With body tracking, a share of the person's
+// shoulder width (an arm is far wider; a wand held close to the camera is
+// wide in pixels but still narrow beside the person), plus some blur.
+// Without it, a share of the frame height: a wand held far from the camera.
+const BODY_WIDTH = 0.07;
+const ALONE_WIDTH = 0.026;
+// A stick at least this wide (pixels) may change from darker than what is
+// behind it to lighter: a grey rod held close, passing from a light wall to a
+// dark shirt. Thin things keep their look (a dark stripe is not a pale cord).
+const GREY_WIDTH = 5;
+const HANDOVER_MS = 400; // A follower found along where the wand was this lately is the wand.
+const STROKE_GAP_MS = 250; // Mid-stroke, a wand unseen this long may be replaced,
+const STROKE_SWITCH = 2.5; // or one this much less prominent than a waved stick.
 
 const mix = (a: Pt, b: Pt, f: number): Pt => ({ x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f });
 
@@ -118,7 +149,12 @@ export class WandTrack {
 
   // What this wand looks like, learnt while it is followed.
   private polarity = 0; // > 0 lighter than its surroundings, < 0 darker.
-  private width = 0;
+  width = 0; // Pixels across, as it has looked.
+  contrast = 0; // Grey levels.
+  motion = 0; // Share of its pixels changing from frame to frame, lately.
+  private run = 0; // Sightings in a row.
+  readonly born: number;
+  segment: Segment | null = null; // As last seen.
   private seen: number[] = []; // 1 or 0 for each recent frame.
   private lengths: number[] = []; // Lengths seen while tentative.
   private confirmedAt = 0;
@@ -150,9 +186,10 @@ export class WandTrack {
   private movedAt = -1e9;
   private restUnit = 30; // The stick-length unit last used for "resting", pixels.
 
-  constructor(caster: 0 | 1, settings: TrackSettings) {
+  constructor(caster: 0 | 1, settings: TrackSettings, born = 0) {
     this.caster = caster;
     this.settings = settings;
+    this.born = born;
   }
 
   private lostMs() {
@@ -183,6 +220,7 @@ export class WandTrack {
       const b = { x: segment.x2, y: segment.y2 };
       let tipFirst: boolean | null = null;
 
+      if (segment.width > (anchor ? BODY_WIDTH * anchor.scale + 2 : ALONE_WIDTH * frame.h)) continue;
       if (!guess) {
         // Something new: it has to look clearly like a wand, and be moving.
         if (segment.moving < 0.3) continue;
@@ -191,17 +229,20 @@ export class WandTrack {
         if (segment.fill < 0.5) continue;
       }
       if (anchor) {
-        let da = Infinity;
-        let db = Infinity;
-        for (const hand of anchor.hands) {
-          if (hand.visibility < 0.4) continue;
-          da = Math.min(da, dist(a, hand.p));
-          db = Math.min(db, dist(b, hand.p));
+        const hands = anchor.hands.filter((hand) => hand.visibility >= HAND_SEEN);
+        if (hands.length) {
+          let da = Infinity;
+          let db = Infinity;
+          for (const hand of hands) {
+            da = Math.min(da, dist(a, hand.p));
+            db = Math.min(db, dist(b, hand.p));
+          }
+          if (Math.min(da, db) > REACH * anchor.scale + 8) continue;
+          if (Math.abs(da - db) < 0.4 * segment.length) continue;
+          tipFirst = da > db;
+        } else if (!guess && anchor.centre && dist(mix(a, b, 0.5), anchor.centre) > AROUND * anchor.scale) {
+          continue;
         }
-        const reach = 0.55 * anchor.scale + 8;
-        if (Math.min(da, db) > reach) continue;
-        if (Math.abs(da - db) < 0.4 * segment.length) continue;
-        tipFirst = da > db;
       } else if (!guess) {
         const mid = (a.x + b.x) / 2;
         if ((mid < frame.w / 2) !== (this.caster === 0)) continue;
@@ -242,13 +283,25 @@ export class WandTrack {
             ? Math.max(still, 0.35 * this.length) + 0.06 * this.speed + 0.6 * this.speed * gap
             : still;
         if (off > 2 * gate || turn > 0.9) continue;
+        // A short piece along its line (a crease in the hand holding it, a
+        // fold in a sleeve), or a far fainter line there, is not the stick,
+        // once it is known.
+        if (this.state === "confirmed" && segment.length < PART_SEEN * this.length) continue;
+        if (this.state === "confirmed" && segment.contrast < FAINTER * this.contrast) continue;
         score *= Math.exp(-0.5 * ((off / gate) ** 2 + (turn / 0.4) ** 2));
-        // The same wand keeps its look: one clearly darker than what is
-        // behind it does not turn into one that is lighter.
+        // The same wand mostly keeps its look. A mid-grey one is darker than
+        // a wall and lighter than a dark shirt, and a shiny one turns light
+        // when it catches a lamp, so a change is allowed, but a match that
+        // keeps it counts for more. A thin one that changes must also be just
+        // where it was expected, and as thin: a stripe next to it, a cord
+        // crossing it or the arm holding it is not.
         if (this.polarity * segment.polarity < 0) {
-          if (Math.abs(this.polarity) > 0.6) continue;
-          score *= 0.25;
+          const strict = Math.abs(this.polarity) > 0.6 && this.width < GREY_WIDTH;
+          const wider = Math.max(segment.width, this.width) / Math.max(1, Math.min(segment.width, this.width));
+          if (strict && (off > 4 + 0.03 * this.length || turn > 0.12 || wider > 1.6)) continue;
+          score *= Math.abs(this.polarity) > 0.6 ? 0.5 : 0.75;
         }
+        if (segment.contrast < FAINTER * this.contrast) score *= 0.35;
         if (this.width > 0 && segment.width > 0) {
           const ratio = Math.max(segment.width, this.width) / Math.min(segment.width, this.width);
           if (ratio > 2) score *= 0.4;
@@ -271,13 +324,18 @@ export class WandTrack {
       this.forget();
     }
     if (choice) this.see(choice, now, anchor);
+    this.run = choice ? this.run + 1 : 0;
     if (this.state === "none") return lost;
     this.seen.push(choice ? 1 : 0);
     if (this.seen.length > CONFIRM_WINDOW) this.seen.shift();
     this.quality += 0.1 * ((choice ? 1 : 0) - this.quality);
 
     if (this.state === "tentative") {
-      if (this.seen.reduce((a, b) => a + b, 0) >= this.settings.confirmFrames && this.steadyLength()) {
+      // A long, clear stick seen in each of the last few frames at a steady
+      // length is believed sooner: a fast wave shows a wand only in bursts.
+      const strong = this.run >= 3 && this.contrast >= STRONG_CONTRAST && this.length >= STRONG_LENGTH * frameH;
+      const enough = this.seen.reduce((a, b) => a + b, 0) >= (strong ? 3 : this.settings.confirmFrames);
+      if (enough && (strong ? this.steadyLength(3, 0.45) : this.steadyLength(4, 0.3))) {
         this.state = "confirmed";
         this.confirmedAt = now;
         this.quality = Math.max(this.quality, 0.8);
@@ -318,6 +376,7 @@ export class WandTrack {
   // Takes in a sighting of the stick: its ends, length, look and motion.
   private see(choice: Choice, now: number, anchor: Anchor | null) {
     const s = choice.segment;
+    this.segment = s;
     const a = { x: s.x1, y: s.y1 };
     const b = { x: s.x2, y: s.y2 };
     let [tip, grip] = choice.tipFirst ? [a, b] : [b, a];
@@ -332,6 +391,9 @@ export class WandTrack {
       this.seen = [];
       this.polarity = s.polarity;
       this.width = s.width;
+      this.contrast = s.contrast;
+      this.motion = s.moving;
+      this.run = 0;
       this.quality = 0;
       this.activity = 0;
       this.pace = 0;
@@ -343,13 +405,20 @@ export class WandTrack {
       // that matches, rebuild the other from the stick's known length. A new
       // length is believed only once it has been seen for a while.
       const ratio = s.length / (this.length || 1);
-      const ux = (tip.x - grip.x) / (s.length || 1);
-      const uy = (tip.y - grip.y) / (s.length || 1);
+      let ux = (tip.x - grip.x) / (s.length || 1);
+      let uy = (tip.y - grip.y) / (s.length || 1);
       const tipOk = dist(tip, guess[0]) < 0.35 * this.length;
       const gripOk = dist(grip, guess[1]) < 0.35 * this.length;
       const odd = ratio < 0.75 || ratio > 1.3;
       this.lengthVotes = odd && ratio > 1 ? this.lengthVotes + 1 : 0;
       if (odd && this.lengthVotes < 6) {
+        // A short piece's slant is a poor guide to the whole stick's: under
+        // half of it seen, the rest is laid along the way it pointed before.
+        if (ratio < 0.5) {
+          const span = dist(guess[0], guess[1]) || 1;
+          ux = (guess[0].x - guess[1].x) / span;
+          uy = (guess[0].y - guess[1].y) / span;
+        }
         if (gripOk && !tipOk) tip = { x: grip.x + ux * this.length, y: grip.y + uy * this.length };
         else if (tipOk && !gripOk) grip = { x: tip.x - ux * this.length, y: tip.y - uy * this.length };
       }
@@ -360,7 +429,9 @@ export class WandTrack {
       const moveGrip = Math.abs((grip.x - this.ends[1].x) * nx + (grip.y - this.ends[1].y) * ny);
       const before = mix(this.ends[0], this.ends[1], 0.5);
       const middle = mix(tip, grip, 0.5);
-      this.velocity = mix(this.velocity, { x: (middle.x - before.x) / dt, y: (middle.y - before.y) / dt }, 0.5);
+      // A stick seen only in part has its middle guessed: trust that less.
+      const trust = odd ? 0.2 : 0.5;
+      this.velocity = mix(this.velocity, { x: (middle.x - before.x) / dt, y: (middle.y - before.y) / dt }, trust);
       this.history.push({ t: now, middle, dir: { x: ux, y: uy }, whole: !odd && tipOk && gripOk });
       while (this.history.length > 2 && now - this.history[1].t >= PACE_WINDOW_MS) this.history.shift();
       this.pace = this.measurePace(now);
@@ -370,10 +441,14 @@ export class WandTrack {
       else if (this.lengthVotes >= 6) this.length = s.length;
       this.polarity += 0.2 * (s.polarity - this.polarity);
       if (s.width > 0) this.width += 0.2 * (s.width - this.width);
+      this.contrast += 0.2 * (s.contrast - this.contrast);
+      this.motion += 0.3 * (s.moving - this.motion);
       // Waving is fast movement kept up for a few frames, that carries the
       // whole stick across most of its own length: a swinging lanyard or a
       // body's sway moves in place, and a glitch lasts one frame.
-      this.fastRun = this.pace >= this.settings.waved ? this.fastRun + 1 : 0;
+      // Only while its own pixels change: following a still stripe to the
+      // next one along (as an arm uncovers it) is not the stick moving.
+      this.fastRun = this.pace >= this.settings.waved && s.moving >= 0.5 ? this.fastRun + 1 : 0;
       this.sweep.push({ x: middle.x, y: middle.y, t: now });
       while (this.sweep.length && now - this.sweep[0].t > SWEEP_MS) this.sweep.shift();
       const box = bounds(this.sweep);
@@ -417,12 +492,22 @@ export class WandTrack {
 
   // Most of the tentative sightings agree on the length (a real stick does;
   // flickering bits of clutter do not).
-  private steadyLength(): boolean {
-    if (this.lengths.length < 4) return false;
+  private steadyLength(least: number, spread: number): boolean {
+    if (this.lengths.length < least) return false;
     const sorted = this.lengths.slice().sort((a, b) => a - b);
     const median = sorted[Math.floor(sorted.length / 2)];
-    const close = this.lengths.filter((l) => Math.abs(l - median) <= 0.3 * median).length;
+    const close = this.lengths.filter((l) => Math.abs(l - median) <= spread * median).length;
     return close >= 0.7 * this.lengths.length;
+  }
+
+  // Drops a stroke in progress, as it was not the wand drawing it.
+  cancelStroke() {
+    this.drawing = false;
+    this.stroke = [];
+    this.times = [];
+    this.armed = false;
+    this.restFor = 0;
+    this.fast = 0;
   }
 
   // Back to no wand at all.
@@ -446,6 +531,17 @@ export class WandTrack {
     this.fy.reset();
     this.recent = [];
     this.pre = [];
+  }
+
+  // How much it looks like a wand: clear, and long (up to a point).
+  prominence(frameH: number): number {
+    return this.contrast * Math.min(1.5, this.length / (0.15 * frameH));
+  }
+
+  // Whether a stick lies along this one, as last seen: the same thing.
+  covers(segment: Segment, now: number): boolean {
+    if (!this.ends || this.state === "none" || now - this.lastSeen > 100) return false;
+    return liesAlong(segment, this.ends, this.width);
   }
 
   // The wand while it rests after moving lately, so the finder keeps it from
@@ -587,76 +683,29 @@ export class WandTrack {
 
 }
 
-// Reads one stroke, or null when it is too small to be a spell. A line spell
-// is a long, brisk swipe; a short or calm straight move is just the wand
-// being moved somewhere.
-function read(points: Pt[], times: number[], unit: number): Recognition | null {
-  const box = bounds(points);
-  if (points.length < 4 || Math.hypot(box.w, box.h) < 0.9 * unit) return null;
-  const result = recognize(points);
-  if (result.id === "hline" || result.id === "vline") {
-    if (Math.max(box.w, box.h) < LINE_MIN * unit) {
-      return { id: null, score: 0, detail: "Too short for a line", closest: result.id };
-    }
-    if (peakSpeed(points, times) < LINE_SPEED * unit) {
-      return { id: null, score: 0, detail: "Too slow for a line: swipe briskly", closest: result.id };
-    }
-  }
-  return result;
-}
-
-// Places inside a stroke where the wand nearly stopped (slowest moments
-// under the limit), away from its ends.
-function nearStops(points: Pt[], times: number[], limit: number): number[] {
-  const n = points.length;
-  const speed = points.map((_, i) => {
-    const a = Math.max(0, i - 1);
-    const b = Math.min(n - 1, i + 1);
-    const dt = (times[b] - times[a]) / 1000;
-    return dt > 0 ? dist(points[a], points[b]) / dt : 0;
-  });
-  const cuts: number[] = [];
-  for (let i = Math.floor(n * 0.15); i < Math.ceil(n * 0.85); i++) {
-    if (speed[i] < limit && speed[i] <= speed[i - 1] && speed[i] <= speed[i + 1]) cuts.push(i);
-  }
-  return cuts;
-}
-
-// Each point replaced by the middle of it and its two neighbours each side,
-// in x and y separately: drops one-frame glitches, keeps corners.
-function median5(points: Pt[]): Pt[] {
-  if (points.length < 5) return points.slice();
-  const mid = (values: number[]) => values.sort((a, b) => a - b)[Math.floor(values.length / 2)];
-  return points.map((_, i) => {
-    const lo = Math.max(0, i - 2);
-    const hi = Math.min(points.length - 1, i + 2);
-    const xs: number[] = [];
-    const ys: number[] = [];
-    for (let j = lo; j <= hi; j++) {
-      xs.push(points[j].x);
-      ys.push(points[j].y);
-    }
-    return { x: mid(xs), y: mid(ys) };
-  });
-}
-
-// Fastest movement over any tenth of a second, pixels a second.
-function peakSpeed(points: Pt[], times: number[]): number {
-  let best = 0;
-  let j = 0;
-  for (let i = 0; i < points.length; i++) {
-    while (j < i && times[i] - times[j + 1] >= 100) j++;
-    const dt = (times[i] - times[j]) / 1000;
-    if (dt >= 0.09) best = Math.max(best, dist(points[i], points[j]) / dt);
-  }
-  return best;
+// Whether a stick lies along another (its ends, and width): close to its
+// line, turned little, and overlapping it.
+function liesAlong(segment: Segment, ends: [Pt, Pt], width: number): boolean {
+  const [tip, grip] = ends;
+  const span = dist(tip, grip) || 1;
+  const ux = (tip.x - grip.x) / span;
+  const uy = (tip.y - grip.y) / span;
+  const sx = segment.x2 - segment.x1;
+  const sy = segment.y2 - segment.y1;
+  if (Math.abs(ux * sy - uy * sx) / (segment.length || 1) > 0.2) return false; // More than ~12 degrees apart.
+  const near = 6 + 0.5 * Math.max(width, segment.width);
+  const off = (x: number, y: number) => Math.abs(-(x - grip.x) * uy + (y - grip.y) * ux);
+  if (off(segment.x1, segment.y1) > near || off(segment.x2, segment.y2) > near) return false;
+  const ta = (segment.x1 - grip.x) * ux + (segment.y1 - grip.y) * uy;
+  const tb = (segment.x2 - grip.x) * ux + (segment.y2 - grip.y) * uy;
+  return Math.min(Math.max(ta, tb), span) - Math.max(Math.min(ta, tb), 0) > 0.3 * Math.min(span, segment.length);
 }
 
 function nearestHand(anchor: Anchor, to: Pt): Hand | null {
   let best: Hand | null = null;
   let bestD = Infinity;
   for (const hand of anchor.hands) {
-    if (hand.visibility < 0.4) continue;
+    if (hand.visibility < HAND_SEEN) continue;
     const d = dist(hand.p, to);
     if (d < bestD) {
       bestD = d;
@@ -672,6 +721,13 @@ export class Wands {
   settings: TrackSettings = { ...DEFAULT_TRACK };
   private pools: [WandTrack[], WandTrack[]] = [[], []];
   private elected: [WandTrack | null, WandTrack | null] = [null, null];
+  private peak = [
+    { value: 0, at: 0 },
+    { value: 0, at: 0 },
+  ];
+  // Each caster's wand as last seen, to hand the part on to whatever follows
+  // the same stick next.
+  private lastWand: ({ ends: [Pt, Pt]; width: number; activity: number; at: number } | null)[] = [null, null];
   private idle: [WandTrack, WandTrack] = [new WandTrack(0, this.settings), new WandTrack(1, this.settings)];
 
   // The caster's wand, if one is in view.
@@ -684,7 +740,15 @@ export class Wands {
     return this.pools[caster].filter((t) => t !== this.elected[caster]);
   }
 
-  update(segments: Segment[], now: number, frame: { w: number; h: number }, anchors: [Anchor | null, Anchor | null]): StrokeDone[] {
+  // `bodies`: body tracking is on, so a caster with no person found picks up
+  // no new wands (one already followed carries on for its moment).
+  update(
+    segments: Segment[],
+    now: number,
+    frame: { w: number; h: number },
+    anchors: [Anchor | null, Anchor | null],
+    bodies = false,
+  ): StrokeDone[] {
     const all = [...this.pools[0], ...this.pools[1], ...this.idle];
     for (const track of all) track.settings = this.settings;
 
@@ -710,11 +774,23 @@ export class Wands {
     }
     // New stick-like things start being followed.
     for (const caster of [0, 1] as const) {
-      const free = segments.filter((s) => !taken.has(s));
+      const mine = anchors[caster];
+      if (bodies && !mine) continue;
+      // A person whose hands are not placed takes no stick nearer someone else.
+      const other = anchors[caster === 0 ? 1 : 0];
+      const handless = !!mine && !mine.hands.some((hand) => hand.visibility >= HAND_SEEN);
+      const theirs = (s: Segment) => {
+        if (!handless || !mine?.centre || !other?.centre) return false;
+        const middle = { x: (s.x1 + s.x2) / 2, y: (s.y1 + s.y2) / 2 };
+        return dist(middle, other.centre) < dist(middle, mine.centre);
+      };
+      const free = segments.filter((s) => !taken.has(s) && !theirs(s));
       for (const choice of this.idle[caster].candidates(free, now, frame, anchors[caster])) {
         if (this.pools[caster].length >= PER_CASTER) break;
         if (taken.has(choice.segment)) continue;
-        const track = new WandTrack(caster, this.settings);
+        // Something already followed, seen twice over (at two sizes, or in pieces).
+        if (this.pools[caster].some((t) => t.covers(choice.segment, now))) continue;
+        const track = new WandTrack(caster, this.settings, now);
         this.pools[caster].push(track);
         given.set(track, choice);
         taken.add(choice.segment);
@@ -737,29 +813,103 @@ export class Wands {
         if (track === this.elected[caster]) done.push(stroke);
       }
       this.pools[caster] = this.pools[caster].filter((t) => t.state !== "none");
+      this.dropDoubles(caster, now);
       if (this.elected[caster] && this.elected[caster]!.state !== "confirmed") this.elected[caster] = null;
-      this.elect(caster, this.settings.acquireLength * frame.h);
+      this.elect(caster, now, frame.h);
     }
     return done;
   }
 
-  // The caster's wand is the confirmed stick that has been waved. It keeps
-  // the part until it is lost, or something else is being waved while it
-  // rests.
-  private elect(caster: 0 | 1, shortest: number) {
-    const current = this.elected[caster];
+  // The caster's wand is a confirmed stick that has been waved, the most
+  // prominent if several have. It keeps the part until it is lost, or
+  // something else is waved while it rests, or something clearly more
+  // wand-like is waved (not mid-stroke).
+  private elect(caster: 0 | 1, now: number, frameH: number) {
+    let current = this.elected[caster];
+    // How clear the wand has been lately: what replaces it should not be far
+    // less clear (when a wand turns end-on or blurs out, the crease in the
+    // hand holding it is not the wand).
+    const peak = this.peak[caster];
+    const dt = Math.max(0, (now - peak.at) / 1000);
+    peak.value *= Math.exp(-dt / PEAK_SECONDS);
+    peak.at = now;
+    if (current && now - current.lastSeen <= SHOWN_MS) peak.value = Math.max(peak.value, current.prominence(frameH));
+    // The wand's stick, now followed by another follower (the wand lost it to
+    // a double for a frame, or lost it in a blur and it was picked up afresh):
+    // that one is the wand. Not mid-stroke, unless the stroke has lost it.
+    if (current?.ends && now === current.lastSeen) {
+      this.lastWand[caster] = { ends: current.ends, width: current.width, activity: current.activity, at: now };
+    }
+    const last = this.lastWand[caster];
+    const missing = !current || (now !== current.lastSeen && (!current.drawing || now - current.lastSeen > STROKE_GAP_MS));
+    if (last && missing && now - last.at <= HANDOVER_MS) {
+      const heir = this.pools[caster].find(
+        (t) => t !== current && t.state === "confirmed" && now === t.lastSeen && !!t.segment && liesAlong(t.segment, last.ends, last.width),
+      );
+      if (heir) {
+        current?.cancelStroke();
+        heir.activity = Math.max(heir.activity, last.activity);
+        this.elected[caster] = heir;
+        this.lastWand[caster] = { ...last, at: now };
+        return;
+      }
+    }
+    // A wand that has faded into something far less clear has been lost.
+    if (current && !current.drawing && current.prominence(frameH) < SETTLE_FOR * peak.value) {
+      this.elected[caster] = current = null;
+    }
+    const shortest = this.settings.acquireLength * frameH;
+    // Waved: kept up fast movement that carried it across its own length
+    // (a hand moving a crease or a fold past does not, for long).
+    const waved = (t: WandTrack) => t.activity >= this.settings.waved;
     let best: WandTrack | null = null;
     for (const track of this.pools[caster]) {
-      if (track === current || track.state !== "confirmed" || track.activity < this.settings.waved) continue;
+      if (track === current || track.state !== "confirmed" || now !== track.lastSeen) continue;
       if (track.length < shortest) continue; // A short bit of clutter looks fast for its size.
-      if (!best || track.activity > best.activity) best = track;
+      // A waved wand's own pixels change. A stripe that only seems to move
+      // (followed from one stripe to the next as an arm covers them) does not.
+      if (track.motion < 0.3) continue;
+      const value = track.prominence(frameH);
+      if (value < SETTLE_FOR * peak.value || !waved(track)) continue;
+      if (!best || value > best.prominence(frameH)) best = track;
     }
     if (!best) return;
-    const resting = current && !current.drawing && current.pace < 0.5;
-    const wavedNow = best.pace >= this.settings.waved;
-    if (!current || (resting && (wavedNow || best.activity > 1.5 * current.activity + 1))) {
+    const value = best.prominence(frameH);
+    if (!current) {
+      this.elected[caster] = best;
+      return;
+    }
+    const gone = now - current.lastSeen;
+    if (current.drawing) {
+      // Mid-stroke a wand is kept through a blur, unless the stroke is
+      // following something else by now.
+      if (gone > STROKE_GAP_MS || (value > STROKE_SWITCH * current.prominence(frameH) && waved(best))) {
+        current.cancelStroke();
+        this.elected[caster] = best;
+      }
+      return;
+    }
+    const resting = current.pace < 0.5 && best.pace >= this.settings.waved;
+    const clearer = value > SWITCH * current.prominence(frameH) && waved(best);
+    if (gone > SHOWN_MS || (resting && value >= 0.7 * current.prominence(frameH)) || clearer) {
       this.elected[caster] = best;
     }
+  }
+
+  // Two followers on one stick (seen at two sizes, or in pieces, as it came
+  // into view): the older keeps it, unless the newer is the wand.
+  private dropDoubles(caster: 0 | 1, now: number) {
+    const pool = this.pools[caster];
+    const gone = new Set<WandTrack>();
+    for (let i = 0; i < pool.length; i++) {
+      for (let j = i + 1; j < pool.length; j++) {
+        const [older, newer] = pool[i].born <= pool[j].born ? [pool[i], pool[j]] : [pool[j], pool[i]];
+        if (gone.has(older) || gone.has(newer) || now !== older.lastSeen || now !== newer.lastSeen) continue;
+        if (!newer.segment || !older.covers(newer.segment, now)) continue;
+        gone.add(newer === this.elected[caster] ? older : newer);
+      }
+    }
+    if (gone.size) this.pools[caster] = pool.filter((t) => !gone.has(t));
   }
 
   // Sticks the finder should not let fade into the background.
@@ -775,5 +925,10 @@ export class Wands {
   reset() {
     this.pools = [[], []];
     this.elected = [null, null];
+    this.peak = [
+      { value: 0, at: 0 },
+      { value: 0, at: 0 },
+    ];
+    this.lastWand = [null, null];
   }
 }

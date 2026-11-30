@@ -66,6 +66,11 @@ export function gameTests() {
   check("practice: one caster's twirl is Leviosa at once", out[0]?.kind === "leviosa");
   out = p.cast(cast(1, "circle", 1));
   check("practice: solo circle is +40 at once", out[0]?.mana === 40);
+  check(
+    "practice: one caster's circle makes the Double Loop (the diagonal), as the drone flies it",
+    out[0]?.title === "Solo: Double Loop" && out[0]?.drone === "Loops the loop twice, bigger",
+    `${out[0]?.title} / ${out[0]?.drone}`,
+  );
 
   const q = new SpellGame();
   q.cast(cast(0, "twirl", 0));

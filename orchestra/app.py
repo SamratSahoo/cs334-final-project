@@ -9,11 +9,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
 import contextlib
 import json
 import logging
 import math
 import re
+import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
@@ -25,7 +28,8 @@ from fastapi.staticfiles import StaticFiles
 
 from . import netinfo
 from .conductor.sounds import AUDIO_SUFFIXES, SECTIONS, SoundBank
-from .config import DEFAULT_PORT, FRONTEND_DIST, LOG_DIR, SOUNDS_DIR, Settings, load_settings
+from .config import DEFAULT_PORT, FRONTEND_DIST, LEADERBOARD_DIR, LOG_DIR, SOUNDS_DIR, Settings, load_settings
+from .leaderboard import Leaderboard
 from .recorder import Recorder
 from .engine import TICK_SECONDS, Engine, monotonic
 from .mocap.natnet import probe_server
@@ -47,6 +51,19 @@ def origin_allowed(origin: str | None) -> bool:
     if origin is None:
         return True
     return urlparse(origin).hostname in LOCAL_HOSTS
+
+
+def _jsonable(value: object) -> object:
+    """A numpy array or number that slipped into the state, as plain JSON.
+    Without this, one such value stopped every tick to the page for good
+    (json.dumps raised, and the page's sender died), while the page still
+    showed itself connected."""
+    if hasattr(value, "tolist"):
+        return value.tolist()
+    if hasattr(value, "item"):
+        return value.item()
+    log.warning("Sending %r to the page as text: it is not JSON", type(value))
+    return str(value)
 
 
 def number(value: object) -> float:
@@ -83,12 +100,12 @@ class Client:
             self.ready.clear()
             messages, self.outbox = self.outbox, []
             for message in messages:
-                await self.socket.send_text(json.dumps(message))
+                await self.socket.send_text(json.dumps(message, default=_jsonable))
             if self.state is not None:
                 state, notes, beats = self.state, self.notes, self.beats
                 self.state, self.notes, self.beats = None, [], []
                 await self.socket.send_text(
-                    json.dumps({"type": "tick", "state": state, "notes": notes, "beats": beats})
+                    json.dumps({"type": "tick", "state": state, "notes": notes, "beats": beats}, default=_jsonable)
                 )
 
 
@@ -97,6 +114,7 @@ class Hub:
         self.engine = engine
         self.clients: set[Client] = set()
         self._ticks = 0
+        self.round_recording = False  # The recording going was started by a Spells round.
 
     def broadcast(self, message: dict) -> None:
         for client in self.clients:
@@ -175,7 +193,7 @@ class Hub:
     def handle(self, message: dict) -> None:
         kind = message.get("type")
         engine = self.engine
-        if engine.recorder is not None and kind not in ("gita.teleop", "drones.teleop", "sim.pointer"):
+        if engine.recorder is not None and kind not in ("gita.teleop", "drones.teleop", "sim.pointer", "spells.log"):
             engine.recorder.command(monotonic(), message)  # Teleop streams are in the states.
         gita = engine.gita
         reachy = engine.reachy
@@ -199,6 +217,7 @@ class Hub:
                 ip = str(message.get("ip") or engine.settings.motive_ip)
                 asyncio.create_task(self.in_worker("probe", _probe, ip))
         elif kind in ("recording.start", "recording.stop"):
+            self.round_recording = False  # By hand: a round's end will not stop it.
             self._record(kind == "recording.start")
         elif isinstance(kind, str) and kind.startswith("replay."):
             self._handle_replay(kind, message)
@@ -282,6 +301,16 @@ class Hub:
             asyncio.create_task(self.in_worker("scan", _scan, domains, settings))
         elif isinstance(kind, str) and kind.startswith("drones."):
             self._handle_drones(kind, message)
+        elif kind == "spells.drone":
+            engine.spell_drone(message)
+        elif kind == "spells.tutorial":
+            engine.spell_tutorial(message)
+        elif kind == "spells.log":
+            # The Spells page's own state and events, into the flight recording.
+            if engine.recorder is not None and engine.recorder.on and not engine.replaying:
+                engine.recorder.spells(monotonic(), {k: v for k, v in message.items() if k != "type"})
+        elif kind == "spells.record":
+            self._record_round(bool(message["on"]))
         elif kind == "reachy.mode":
             reachy.set_mode(str(message["mode"]))
         elif kind == "reachy.pose":
@@ -289,7 +318,10 @@ class Hub:
         elif kind == "reachy.center":
             reachy.center()
         elif kind == "reachy.wake":
-            reachy.wake()
+            if message.get("ifAsleep"):
+                reachy.wake_if_asleep()  # Start, on the Spells page.
+            else:
+                reachy.wake()
         elif kind == "reachy.sleep":
             reachy.sleep()
         elif kind == "reachy.daemon":
@@ -320,6 +352,22 @@ class Hub:
         elif recorder.on:
             name = recorder.path.name if recorder.path else ""
             asyncio.create_task(self._finish_recording(name))
+
+    def _record_round(self, on: bool) -> None:
+        """A Spells round is recorded from its start until its drone is down. A
+        recording already going (by hand, or an earlier round) is left going,
+        and one started by hand is never stopped from here."""
+        recorder = self.engine.recorder
+        if recorder is None or self.engine.replaying:
+            return
+        if on:
+            if not recorder.on:
+                self._record(True)
+                self.round_recording = True
+        elif self.round_recording:
+            self.round_recording = False
+            if recorder.on:
+                self._record(False)
 
     async def _finish_recording(self, name: str) -> None:
         """Stopping waits for the file to be written out, off the loop."""
@@ -414,6 +462,10 @@ class Hub:
             drones.kill()
         elif kind == "drones.identify":
             drones.identify(int(message["index"]))
+        elif kind == "drones.body":
+            body = message.get("body")
+            drones.set_body(int(message["index"]), None if body is None else int(body))
+            engine.save()
         else:
             log.warning("Ignoring unknown message %r", kind)
 
@@ -458,8 +510,12 @@ def create_app(
     sounds_dir: Path = SOUNDS_DIR,
     dist: Path = FRONTEND_DIST,
     persist: bool = True,
+    leaderboard_dir: Path | None = None,
 ) -> FastAPI:
     bank = SoundBank(sounds_dir)
+    if leaderboard_dir is None:
+        leaderboard_dir = LEADERBOARD_DIR if persist else Path(tempfile.mkdtemp(prefix="leaderboard-"))
+    board = Leaderboard(leaderboard_dir)
     engine = Engine(settings or load_settings(), bank, persist=persist)
     if persist:
         # Ready to record; the Record button starts it. Tests (persist=False) have none.
@@ -529,6 +585,46 @@ def create_app(
         bank.rescan()
         hub.broadcast_config()
         return {"saved": name}
+
+    # The Spells leaderboard: each timed round's points and Leviosa photo.
+    @app.get("/api/leaderboard")
+    async def leaderboard() -> dict:
+        return {"entries": board.entries()}
+
+    @app.post("/api/leaderboard")
+    async def leaderboard_add(request: Request) -> dict:
+        if not origin_allowed(request.headers.get("origin")):
+            raise HTTPException(403, "Cross-site entry refused")
+        try:
+            body = await request.json()
+            photo = body.get("photo")
+            data = base64.b64decode(photo, validate=True) if photo else None
+            return board.add(body.get("points"), body.get("hoops", 0), body.get("mana", 0),
+                             body.get("players", 2), body.get("seconds", 0), data)
+        except (ValueError, TypeError, AttributeError, binascii.Error) as exc:
+            raise HTTPException(422, f"Not a leaderboard entry: {exc}") from exc
+
+    @app.get("/api/leaderboard/{entry_id}/photo")
+    async def leaderboard_photo(entry_id: str) -> FileResponse:
+        try:
+            path = board.photo_path(entry_id)
+        except ValueError:
+            raise HTTPException(404, "No such entry") from None
+        if not path.exists():
+            raise HTTPException(404, "No photo")
+        return FileResponse(path, media_type="image/jpeg")
+
+    @app.delete("/api/leaderboard/{entry_id}")
+    async def leaderboard_delete(entry_id: str, request: Request) -> dict:
+        if not origin_allowed(request.headers.get("origin")):
+            raise HTTPException(403, "Cross-site delete refused")
+        try:
+            removed = board.delete(entry_id)
+        except ValueError:
+            removed = False
+        if not removed:
+            raise HTTPException(404, "No such entry")
+        return {"removed": entry_id}
 
     app.mount("/sounds", StaticFiles(directory=sounds_dir), name="sounds")
 

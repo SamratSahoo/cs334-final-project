@@ -11,6 +11,8 @@
     "clip": "esbuild tests/clip.ts --bundle --platform=node --format=esm --log-level=warning --outfile=node_modules/.cache/clip.mjs && node node_modules/.cache/clip.mjs"
   },
   "dependencies": {
+    "@fontsource/cinzel": "5.3.0",
+    "@fontsource/cormorant-garamond": "5.3.0",
     "@mediapipe/tasks-vision": "1.2.2",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

@@ -7,8 +7,10 @@
 It prints the session's shape (how long, how much mocap, wand tracking, the
 music), then for each drone what it was asked for and what it did: its flight
 states, the height it was sent to against the height it reached, how well one
-followed the other, and the throttle actually sent. Then every message, notice
-and command in time order. --csv writes the per-tick numbers for plotting.
+followed the other, and the throttle actually sent. A Spells round adds its
+strokes (what each read as), outcomes and round events, and how closely the
+drone followed each spell's motion. Then every message, notice and command in
+time order. --csv writes the per-tick numbers for plotting.
 """
 
 from __future__ import annotations
@@ -51,6 +53,65 @@ def runs(values: list[str]) -> list[tuple[str, int]]:
     return out
 
 
+CASTERS = ("Caster I", "Caster II")
+
+
+def spells_report(spells: list[dict], states: list[dict], timeline: list) -> None:
+    """The Spells page's part: its events, and the drone's spell motions."""
+    print("\nspells:")
+    kinds = Counter(e["e"].get("what") for e in spells)
+    print("  page events:", dict(kinds) if kinds else "none (an older recording, or not from a round)")
+    for e in spells:
+        x, when = e["e"], e["t"]
+        what = x.get("what")
+        if what == "round":
+            extra = {k: v for k, v in x.items() if k not in ("what", "page", "event", "settings", "game", "round")}
+            timeline.append((when, f"round: {x.get('event')} {extra if extra else ''}".rstrip()))
+            if x.get("event") == "start" and x.get("settings"):
+                st = x["settings"]
+                print(f"  round started: {st.get('players')} player(s), wands from {st.get('source')}, "
+                      f"drone {'on' if st.get('drone') else 'off'}, mocap wands {st.get('mocap', {}).get('wands')}")
+        elif what == "stroke":
+            r = x.get("result") or {}
+            pts = np.array(x.get("points") or [[np.nan] * 3])
+            size = np.nanmax(pts, axis=0) - np.nanmin(pts, axis=0) if len(pts) > 1 else np.zeros(3)
+            seconds = (x.get("endedAt", 0) - x.get("startedAt", 0)) / 1000
+            read = r.get("id") or f"nothing ({r.get('detail', 'too small')})"
+            timeline.append((when, f"stroke: {CASTERS[x.get('caster', 0)]} wand {x.get('wand')} -> {read} "
+                                   f"[{x.get('reason')}, {seconds:.1f}s, {len(pts)} pts, "
+                                   f"size {size[0]:.2f}x{size[1]:.2f}x{size[2]:.2f} m, score {r.get('score', 0):.2f}]"))
+        elif what == "outcome":
+            o = x.get("outcome", {})
+            g = x.get("game", {})
+            timeline.append((when, f"outcome: {o.get('kind')} {o.get('title')!r} ({o.get('detail')}); "
+                                   f"mana {g.get('mana')}, hoop {g.get('level')}, {g.get('phase')}"))
+    # Each spell motion the drone flew: how far it was from where the motion wanted it.
+    flown: dict[str, list[float]] = {}
+    seen = []
+    for s in states:
+        d = s["s"]["drones"]
+        sp = d.get("spells") or {}
+        if not sp.get("drone"):
+            continue
+        seen.append(bool(sp.get("seen")))
+        motion = (sp.get("debug") or {}).get("motion")
+        unit = next((u for u in d["drones"] if u["color"] == sp["drone"]), None)
+        if motion and unit and unit.get("state") == "flight" and unit.get("x") is not None:
+            gap = float(np.linalg.norm(np.array((unit["x"], unit["y"], unit["z"])) - np.array(motion["target"])))
+            flown.setdefault(motion["key"], []).append(gap)
+    if seen:
+        print(f"  the spells' drone was seen by the mocap {np.mean(seen):.0%} of the time it was assigned")
+    for key, gaps in flown.items():
+        print(f"  {key}: {len(gaps) / 25:.1f} s flown, off its path median {np.median(gaps) * 100:.1f} cm, "
+              f"90% within {np.percentile(gaps, 90) * 100:.1f} cm (flips included)")
+    notes = runs([(s["s"]["drones"].get("spells") or {}).get("note", "") for s in states])
+    at = 0
+    for text, n in notes:
+        if text:
+            timeline.append((states[at]["t"], f"spells drone: {text}"))
+        at += n
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("file", nargs="?", type=Path)
@@ -60,7 +121,7 @@ def main() -> None:
     if path is None:
         sys.exit(f"No recordings in {LOGS}")
 
-    frames, states, timeline = 0, [], []
+    frames, states, timeline, spells = 0, [], [], []
     t0 = None
     for e in events(path):
         t0 = e["t"] if t0 is None else t0
@@ -74,6 +135,8 @@ def main() -> None:
             timeline.append((e["t"], f"command {e['c'].get('type')} {c if c else ''}".rstrip()))
         elif k == "note":
             timeline.append((e["t"], f"notice: {e['text']}"))
+        elif k == "spells":
+            spells.append(e)
     if not states:
         sys.exit(f"{path.name}: no states recorded")
     t = np.array([s["t"] for s in states]) - t0
@@ -125,7 +188,10 @@ def main() -> None:
                   f"(mean |{np.mean(np.abs(throttle[up])):.0f}|); roll/pitch/yaw up to {sideways[up].max():.0f}")
             # How well it held its spot, by what the controller was doing.
             off: dict[str, list[float]] = {}
-            for u in units:
+            for d, u in zip(drones, units):
+                # (Flying a spell's motion is meant to be away from its spot: that is measured in Spells.)
+                if ((d.get("spells") or {}).get("debug") or {}).get("motion"):
+                    continue
                 f = (u or {}).get("formation") or {}
                 if u and u.get("state") == "flight" and f.get("target") and u.get("x") is not None:
                     gap = float(np.hypot(u["x"] - f["target"][0], u["z"] - f["target"][2]))
@@ -146,6 +212,9 @@ def main() -> None:
             print("  never airborne")
         rows.append((name, flight, height, throttle))
 
+    if spells or any(d.get("mode") == "spells" for d in drones):
+        spells_report(spells, states, timeline)
+
     print("\nwhat happened:")
     messages = runs([d["message"] for d in drones])
     at = 0
@@ -153,7 +222,7 @@ def main() -> None:
         if text:
             timeline.append((states[at]["t"], f"drones: {text}"))
         at += n
-    for when, text in sorted(timeline)[:300]:
+    for when, text in sorted(timeline, key=lambda item: item[0])[:600]:
         print(f"  {when - t0:7.1f}s  {text}")
 
     if args.csv:

@@ -48,7 +48,9 @@ markers leaves both where they are.
 ## Spells: two casters and a camera
 
 The **Spells** tab is the casters' screen (press **Full screen** for a TV or
-projector). A webcam watches two casters; each holds a wand, a plain straight
+projector). The **1 player / 2 players** switch at the top picks the game: with
+1 player, Caster I plays alone (Leviosa and the hoops need only them, and with
+mocap wands they use whichever wand they last waved). A webcam watches two casters; each holds a wand, a plain straight
 stick. The page finds each stick in the picture, follows its tip, and when a
 caster draws a shape in the air and holds still, reads the shape. Spells cast
 by both casters within a few seconds of each other combine. The drones do not
@@ -62,9 +64,95 @@ move yet: each result says what the drone *will* do.
 - With 100 mana, both casters draw the **square** (hoop 1), then the
   **heart** (hoop 2), then the **star** (hoop 3).
 
+**Reachy explains the game.** Pressing Start has Reachy Mini say a short
+tutorial through its own speaker (about 25-30 s: Leviosa, the spells, mana,
+the hoops), its head moving as it talks. The speech is made on this laptop by
+Kokoro (an open-weight text-to-speech model, voice `af_heart`; fetch its model
+once with `.venv/bin/python scripts/get_kokoro.py`, or macOS's `say` is used)
+and kept in `.orchestra/speech`; Reachy's daemon plays it (the
+Spells page starts the real robot's daemon when it opens, if none is running).
+With no Reachy, the laptop's speakers say it. A Skip button on the glass stops
+it, and Settings can turn it off. The words are `TUTORIAL` in
+`orchestra/robots/speech.py`.
+
+**Timed rounds.** The Spells page opens on a start screen: pick 1 or 2
+players and press **Start** (or **Free play** to cast without the clock;
+cancelling or closing a round comes back here). The 2:00 clock starts at the
+first Leviosa, and the webcam takes the casters' photo at that moment (with
+mocap wands the camera opens when Start is pressed, with a small preview so
+everyone gets in the picture). Each hoop flown before time is up (square,
+heart, star, then round again) scores a point. When time is up the score and
+photo go on the **Leaderboard** page (kept by the server in
+`.orchestra/leaderboard/`; hover an entry to remove a test round). The round
+length and points per hoop are `ROUND` in `frontend/src/spells/spellbook.ts`.
+
+**The drone.** With the drone on (the start screen, or Settings), one real
+drone flies the game. The Spells page connects the real drones (USB
+controllers) by itself, and keeps trying while none is plugged in; it never
+flies the simulator.
+- Leviosa takes off the first ready drone, which climbs to hover at 1.2 m.
+- Each spell flies the motion the spellbook names for it. A spell cast alone
+  flies its own small motion, two cast together fly their pair, and with
+  1 player a spell flies the pair of two of it (the table's diagonal).
+- A goal spell flies the drone out 1.2 m, away from the casters, and back:
+  through a hoop placed there.
+- The end of a round (after the motion under way), New game, or Cancel round
+  lands it. Nothing else does: if the mocap cannot see the drone (it never saw
+  it rise, or loses it), it hovers on its own and the spells wait until it is
+  seen again. STOP ALL still lands everything.
+
+If Motive loses a drone's rigid body (too few of its markers in view for it to
+solve), the drone is followed by its markers that are still seen, loose, so it
+is still steered; a spell it was flying while out of sight for over 3 s is
+dropped, and the next one cast flies once it is seen again.
+
+A drone that is a rigid body in Motive is followed by that rigid body: it is
+the one (not a wand) that rises when the drone takes off, or the one chosen in
+the Spells page's Settings > Drone. The hoops can be rigid bodies too (Settings
+> Drone, one per hoop or one for all three): a goal spell then flies the drone
+from its side of the hoop straight through the middle (found from the hoop's
+markers, so put them round its ring) and back. With no hoop set it flies the
+straight pass. When the drone is back from a hoop, Gita does a little spin (one
+turn on the spot, in whatever mode it is in; not while stopped). Settings >
+Drone can turn that off.
+
+The circle spells loop the loop (a vertical circle in the air, facing the
+casters) rather than flip: the CoDrone refused every flip asked of it on
+2026-11-28, needing half its throttle just to hover, with its battery reading
+under 40% moments after takeoff. A loop is flown by the controller like any
+other path. The Spells page shows each drone's battery at all times (as last
+heard: its radio often goes quiet in flight).
+
+**Recording a round.** Start also starts the flight recorder (unless a
+recording is already going), and it stops once the round is over and the drone
+is down. Besides every mocap frame and the dashboard's whole state 25 times a
+second, the recording keeps the Spells page's own state (its wands, each
+stroke's 3D points and what it read as, outcomes, game and round) and the
+drone's spell motion (where it was meant to be, pace). Read one with
+`.venv/bin/python scripts/analyze_log.py` (the newest session), which adds a
+Spells section and a timeline. The Dance Studio
+and Kitchen are read with their known up axes (Y and Z).
+
+The paths are in `orchestra/robots/spellflight.py`, flown by the mocap flight
+controller that Height mode uses. They keep 0.6 m from the casters' wands (or
+no nearer than a caster already stands) and
+clear of Gita and the other drones, and are flown smaller or skipped when they
+would not fit; the page says which. Flips need the usual flip height, and clear
+air where they come down. Real drones need the mocap scene captured on Setup. A
+low power limit makes the motions slower, with the same shape.
+
 The **Spellbook** view shows how to draw every shape, what each pair of
 spells makes, and how mana adds up. Change the spells, combinations and
 numbers in `frontend/src/spells/spellbook.ts`.
+
+With **Motion capture** (the default wand source), each wand is a Motive rigid
+body. A rigid body whose markers lie roughly in a line is a wand, whatever its
+Streaming ID (`orchestra/mocap/bodies.py` judges each body's shape from the
+markers Motive labels with it, so **Labeled Markers** must be streamed). Bodies
+whose markers spread out, like drones and robots, are never taken for wands.
+With no labeled markers, a rigid body counts as a wand once it is waved.
+Settings > Wands lists every rigid body and its shape, and can still set a
+caster's wand by ID.
 
 How the camera finds a wand (`frontend/src/spells/vision/`): it looks for
 thin, straight bars that are darker or lighter than both their sides (an
@@ -182,7 +270,7 @@ and the laptop must be on `EE-IoT`. No Docker or ROS is needed on the laptop: th
 dashboard speaks ROS 2's network protocol directly.
 
 The robot's interface is wired in and confirmed against the course's live Gita.
-Under the robot's namespace `/gita_<id>` (id 1 is Packard, 3 is Rosie):
+Under the robot's namespace `/gita_<id>` (id 1 is Packard, 3 is Rosie; a `/gita_2` has also been seen on the network):
 
 | Topic | What it does |
 | --- | --- |

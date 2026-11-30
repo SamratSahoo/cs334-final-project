@@ -49,7 +49,7 @@ function Combinations() {
           <tr>
             <th scope="col">
               <span className="combo-axis">
-                <span className="caster-chip c1">1</span> × <span className="caster-chip c2">2</span>
+                <span className="caster-chip c1">I</span> × <span className="caster-chip c2">II</span>
               </span>
             </th>
             {PERFORM_SHAPES.map((s) => (
@@ -190,13 +190,17 @@ export function Spellbook({ window }: { window: number }) {
         </p>
         <h3 className="combo-title">What two spells make</h3>
         <Combinations />
+        <p className="hint">
+          Playing alone (1 player), a spell makes the pair of two of it, down the table's diagonal: a line is the Grand
+          Sway, a circle the Double Loop.
+        </p>
       </section>
 
       <section className="book-section">
         <h3>Helping the camera see your wand</h3>
         <ul className="tips">
           <li>Use a straight stick that is clearly darker or lighter than what is behind it.</li>
-          <li>Caster 1 stands on the left of the picture, Caster 2 on the right.</li>
+          <li>Caster I stands on the left of the picture, Caster II on the right.</li>
           <li>Plain clothes help; stripes can look like wands.</li>
           <li>Good light keeps a fast wand sharp. In a dim room, draw a little slower.</li>
         </ul>

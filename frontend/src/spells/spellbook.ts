@@ -53,7 +53,7 @@ export const SPELLS: Record<ShapeId, Spell> = {
     name: "Circle",
     kind: "perform",
     mana: 40,
-    drone: "Does a flip",
+    drone: "Loops the loop: a circle in the air",
     howTo: "Once around, then hold still",
   },
   square: {
@@ -100,6 +100,13 @@ export const MANA = {
   roundTo: 5,
 };
 
+// Timed rounds (the Start button): the clock starts at the first Leviosa,
+// and each hoop flown (a goal spell: square, heart, star) scores.
+export const ROUND = {
+  seconds: 120,
+  pointsPerHoop: 1,
+};
+
 export interface Combo {
   name: string;
   drone: string;
@@ -111,14 +118,14 @@ export const comboKey = (a: ShapeId, b: ShapeId) => [a, b].sort().join("+");
 export const COMBOS: Record<string, Combo> = {
   [comboKey("hline", "hline")]: { name: "Grand Sway", drone: "Sways wide, left and right" },
   [comboKey("vline", "vline")]: { name: "Grand Bob", drone: "Rises and dips, extra tall" },
-  [comboKey("triangle", "triangle")]: { name: "Triangle Spin", drone: "Flies a big triangle on the XZ plane, spinning" },
-  [comboKey("circle", "circle")]: { name: "Double Flip", drone: "Flips twice" },
+  [comboKey("triangle", "triangle")]: { name: "Triangle Spin", drone: "Flies a big triangle on the XZ plane, then again upside down: a star" },
+  [comboKey("circle", "circle")]: { name: "Double Loop", drone: "Loops the loop twice, bigger" },
   [comboKey("hline", "vline")]: { name: "Figure Eight", drone: "Sways and bobs at once, tracing a sideways 8" },
-  [comboKey("hline", "triangle")]: { name: "Slalom", drone: "Weaves left and right along a triangle" },
-  [comboKey("hline", "circle")]: { name: "Barrel Roll", drone: "Slides sideways into a side flip" },
-  [comboKey("vline", "triangle")]: { name: "Rising Triangle", drone: "Climbs while it flies a triangle, then sinks back" },
-  [comboKey("vline", "circle")]: { name: "Pop Flip", drone: "Hops up, then flips" },
-  [comboKey("triangle", "circle")]: { name: "Trick Triangle", drone: "Flies a triangle and flips at the last corner" },
+  [comboKey("hline", "triangle")]: { name: "Slalom", drone: "Weaves along a triangle on the XZ plane" },
+  [comboKey("hline", "circle")]: { name: "Barrel Roll", drone: "Rolls sideways, looping the loop as it slides along" },
+  [comboKey("vline", "triangle")]: { name: "Rising Triangle", drone: "Climbs a triangle on the YZ plane: up, away and back" },
+  [comboKey("vline", "circle")]: { name: "Pop Loop", drone: "Hops up, then loops the loop" },
+  [comboKey("triangle", "circle")]: { name: "Trick Triangle", drone: "Flies a triangle on the XZ plane, looping the loop at a corner" },
 };
 
 export type Teamwork = "solo" | "duet" | "harmony";

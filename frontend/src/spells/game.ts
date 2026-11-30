@@ -35,6 +35,7 @@ export type Phase = "asleep" | "flying" | "won";
 export interface GameOptions {
   window: number; // Seconds a spell waits for the other caster's.
   practice: boolean; // One caster can play alone: no waiting, Leviosa and hoops alone.
+  loop?: boolean; // After the last hoop, start over at the first (timed rounds), rather than win.
 }
 
 const LEVELS = 3;
@@ -177,6 +178,15 @@ export class SpellGame {
       const cleared = this.level;
       this.mana = 0;
       this.level += 1;
+      if (this.level > LEVELS && this.options.loop) {
+        this.level = 1;
+        return this.outcome(casts, {
+          kind: "goal",
+          title: `Through hoop ${cleared}!`,
+          detail: `All three hoops flown. Round again: gather mana, then draw the ${SPELLS[goalFor(1)].name}`,
+          drone: SPELLS[goal].drone,
+        });
+      }
       if (this.level > LEVELS) {
         this.phase = "won";
         this.level = LEVELS;
@@ -201,10 +211,13 @@ export class SpellGame {
     const before = this.mana;
     this.mana = Math.min(MANA.max, this.mana + mana);
     const gained = this.mana - before;
-    const combo = together ? COMBOS[comboKey(shapes[0], shapes[1])] : null;
+    // With one player, a spell makes the pair of two of it (the table's
+    // diagonal), as the drone flies it; the mana stays a solo's.
+    const pair = together ? comboKey(shapes[0], shapes[1]) : this.options.practice ? comboKey(shapes[0], shapes[0]) : null;
+    const combo = pair ? COMBOS[pair] : null;
     const label = teamwork === "harmony" ? "Harmony" : teamwork === "duet" ? "Duet" : "Solo";
     const bonus = teamwork === "harmony" ? (inSync ? ` · in sync ×${MANA.inSync}` : ` · ×${MANA.harmony}`) : teamwork === "duet" ? ` · ×${MANA.duet}` : "";
-    const full = this.mana >= MANA.max ? ` · Mana full: draw the ${SPELLS[goal].name} together` : "";
+    const full = this.mana >= MANA.max ? ` · Mana full: draw the ${SPELLS[goal].name}${this.options.practice ? "" : " together"}` : "";
     return this.outcome(casts, {
       kind: "perform",
       title: combo ? `${label}: ${combo.name}` : SPELLS[shapes[0]].name,

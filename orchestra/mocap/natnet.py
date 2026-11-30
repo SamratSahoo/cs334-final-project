@@ -9,6 +9,11 @@ Why markers, not rigid bodies: a two-marker wand cannot be a rigid body, because
 Motive needs at least three markers to define one. That also rules out VRPN,
 which only carries rigid bodies. In Motive's streaming settings, *Labeled
 Markers* and *Unlabeled Markers* must both be on.
+
+Rigid bodies are read too (their Streaming ID, pose and whether Motive is
+tracking them): the Spells page's wands are rigid bodies. Their names travel in
+a separate model-definition packet the relay does not forward, so they are
+known by ID.
 """
 
 from __future__ import annotations
@@ -50,10 +55,25 @@ class Marker:
 
 
 @dataclass(slots=True)
+class RigidBody:
+    id: int  # Motive's Streaming ID.
+    x: float
+    y: float
+    z: float
+    qx: float = 0.0
+    qy: float = 0.0
+    qz: float = 0.0
+    qw: float = 1.0
+    error: float = 0.0  # Mean marker error, metres.
+    tracked: bool = True
+
+
+@dataclass(slots=True)
 class MocapFrame:
     number: int
     markers: list[Marker]
     rigid_body_count: int = 0
+    rigid_bodies: list[RigidBody] = field(default_factory=list)
     motive_timestamp: float | None = None
     received_at: float = field(default_factory=time.monotonic)
 
@@ -138,6 +158,19 @@ def _skip_rigid_body(r: _Reader, major: int) -> None:
     r.skip(4 + 2)  # mean error, tracking-valid param
 
 
+def _rigid_body(r: _Reader, major: int) -> RigidBody:
+    if major < 3:
+        raise ValueError("NatNet < 3.0 is not supported")
+    body_id = r.i32()
+    x, y, z = r.vec3()
+    qx, qy, qz = r.vec3()
+    qw = r.f32()
+    error = r.f32()
+    params = struct.unpack_from("<h", r.data, r.pos)[0]
+    r.skip(2)
+    return RigidBody(body_id, x, y, z, qx, qy, qz, qw, error, tracked=bool(params & 0x01))
+
+
 def parse_frame(payload: bytes, major: int, minor: int) -> MocapFrame:
     """Decode a NAT_FRAMEOFDATA payload (the bytes after the 4-byte header)."""
     r = _Reader(payload)
@@ -164,8 +197,7 @@ def parse_frame(payload: bytes, major: int, minor: int) -> MocapFrame:
     rigid_body_count = r.count()
     if sized:
         r.skip(4)
-    for _ in range(rigid_body_count):
-        _skip_rigid_body(r, major)
+    rigid_bodies = [_rigid_body(r, major) for _ in range(rigid_body_count)]
 
     skeleton_count = r.count()
     if sized:
@@ -213,7 +245,7 @@ def parse_frame(payload: bytes, major: int, minor: int) -> MocapFrame:
     r.skip(4 + 4)  # timecode, timecode sub
     timestamp = r.f64()
 
-    return MocapFrame(number, markers, rigid_body_count, timestamp)
+    return MocapFrame(number, markers, rigid_body_count, rigid_bodies, timestamp)
 
 
 class StreamClock:

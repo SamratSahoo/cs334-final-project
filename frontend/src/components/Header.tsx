@@ -4,11 +4,12 @@ import { live, useLive } from "../live";
 import type { Tick } from "../types";
 import { StatusIcon, type Level } from "./ui";
 
-export type Page = "perform" | "spells" | "setup" | "sounds";
+export type Page = "perform" | "spells" | "leaderboard" | "setup" | "sounds";
 
 const PAGES: { id: Page; label: string }[] = [
   { id: "perform", label: "Perform" },
   { id: "spells", label: "Spells" },
+  { id: "leaderboard", label: "Leaderboard" },
   { id: "setup", label: "Setup" },
   { id: "sounds", label: "Sounds" },
 ];
@@ -83,6 +84,14 @@ function RecordButton() {
   );
 }
 
+export function MenuIcon() {
+  return (
+    <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true">
+      <path d="M3 5.5h14M3 10h14M3 14.5h14" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 function Pill({ name, status }: { name: string; status: [Level, string] }) {
   const [level, text] = status;
   return (
@@ -99,11 +108,15 @@ export function Header({
   onPage,
   replays,
   onReplays,
+  hidden = false,
+  onHide,
 }: {
   page: Page;
   onPage: (page: Page) => void;
   replays: boolean;
   onReplays: (open: boolean) => void;
+  hidden?: boolean; // Collapsed (the Spells page): still mounted, so Space still stops everything.
+  onHide?: () => void; // Where it can be collapsed, a ☰ button that does.
 }) {
   const { state } = useLive(6);
   const [soundOn, setSoundOn] = useState(false);
@@ -124,7 +137,12 @@ export function Header({
   }, []);
 
   return (
-    <header className="header">
+    <header className="header" hidden={hidden}>
+      {onHide && (
+        <button className="bar-toggle" aria-label="Hide the top bar" title="Hide the top bar" onClick={onHide}>
+          <MenuIcon />
+        </button>
+      )}
       <h1 className="wordmark">Robot Orchestra</h1>
       <nav className="tabs" role="tablist" aria-label="Pages">
         {PAGES.map((item) => (

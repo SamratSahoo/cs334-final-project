@@ -228,7 +228,7 @@ export function recognize(stroke: Pt[]): Recognition {
   }
 
   if (best.score >= RECOGNITION.accept || starLike) {
-    return { id: best.id, score: Math.min(1, best.score), detail: `${corners} corners, ${Math.round(best.score * 100)}% like a ${NAMES[best.id]}` };
+    return { id: best.id, score: Math.min(1, best.score), detail: `${corners} corner${corners === 1 ? "" : "s"}, ${Math.round(best.score * 100)}% like a ${NAMES[best.id]}` };
   }
   return {
     id: null,

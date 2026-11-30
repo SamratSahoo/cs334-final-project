@@ -431,6 +431,16 @@ class Gita:
         self.message = f"Spinning {self._spin_rotations}x"
         return True
 
+    def spin(self, rotations: float = 1.0, why: str = "") -> bool:
+        """A spin on the spot, whatever mode Gita is in (the Spells page's:
+        when the drone is back from a hoop). Not while a stop is latched, nor
+        while it is driven by the keys. Returns whether it spins."""
+        if self.gate.stopped or self.keyed:
+            return False
+        self._spin_remaining = max(0.0, float(rotations)) * 2.0 * math.pi
+        self.message = f"Spinning{f': {why}' if why else ''}"
+        return self._spin_remaining > 0.0
+
     @property
     def spinning(self) -> bool:
         return self._spin_remaining > 0.0

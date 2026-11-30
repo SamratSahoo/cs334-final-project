@@ -6,15 +6,19 @@
 //
 // It prints a timeline, every stroke and what it read as, and a summary, and
 // writes <clip>-tracked.mp4 beside the clip: each caster's wand in their
-// colour, other stick-like things dashed, stick candidates in cyan, and the
-// strokes. Needs ffmpeg. Body tracking is not available here (it runs only in
-// the browser), so this is the "Stick only" mode.
+// colour, other stick-like things dashed, stick candidates in cyan, each
+// person's hands as rings, and the strokes. Needs ffmpeg.
+//
+// Body tracking runs only in the browser. With it on, the page saves what it
+// found beside the clip (<clip>.bodies.json), and the replay uses that, as the
+// page did ("Stick + body"). Without that file it replays "Stick only".
 
 import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { dist, type Pt } from "../src/spells/geometry";
 import { SPELLS } from "../src/spells/spellbook";
 import { StickFinder } from "../src/spells/vision/sticks";
-import { type StrokeDone, Wands } from "../src/spells/vision/wands";
+import { type Anchor, type StrokeDone, Wands } from "../src/spells/vision/wands";
 
 const W = 480;
 const H = 270;
@@ -33,6 +37,18 @@ if (!file) {
 }
 const writeVideo = !args.includes("--no-video");
 const out = file.replace(/\.[^.]+$/, "") + "-tracked.mp4";
+// People found by body tracking while the clip was recorded: ms from its start.
+const bodiesFile = file.replace(/\.[^.]+$/, "") + ".bodies.json";
+const bodies: { t: number; anchors: [Anchor | null, Anchor | null] }[] = existsSync(bodiesFile)
+  ? JSON.parse(readFileSync(bodiesFile, "utf8"))
+  : [];
+let bodyAt = 0;
+function anchorsAt(now: number): [Anchor | null, Anchor | null] {
+  while (bodyAt + 1 < bodies.length && bodies[bodyAt + 1].t <= now) bodyAt++;
+  const entry = bodies[bodyAt];
+  return entry && entry.t <= now && now - entry.t < 500 ? entry.anchors : [null, null];
+}
+console.log(bodies.length ? `Body tracking from ${bodiesFile}` : "No body tracking saved with this clip: replaying \"Stick only\".");
 
 // Mirrored and cropped to 16:9 at the working size, as the page does.
 const decoder = spawn("ffmpeg", [
@@ -109,6 +125,7 @@ function annotate(rgba: Uint8Array, now: number): Uint8Array {
   for (const s of finder.segments) line(img, { x: s.x1, y: s.y1 }, { x: s.x2, y: s.y2 }, [90, 230, 220], 1);
   for (const caster of [0, 1] as const) {
     const color = COLORS[caster];
+    for (const hand of anchorsAt(now)[caster]?.hands ?? []) if (hand.visibility >= 0.4) ring(img, hand.p, 6, color);
     for (const other of wands.others(caster)) {
       if (other.ends) line(img, other.ends[1], other.ends[0], color, 1, true);
     }
@@ -141,7 +158,7 @@ function handle(frame: Buffer): boolean {
   const now = (frames * 1000) / FPS;
   const started = performance.now();
   const segments = finder.processRGBA(new Uint8ClampedArray(frame.buffer, frame.byteOffset, frameBytes), now);
-  const done = wands.update(segments, now, { w: W, h: H }, [null, null]);
+  const done = wands.update(segments, now, { w: W, h: H }, anchorsAt(now), bodies.length > 0);
   finder.hold(wands.held(now));
   busyMs += performance.now() - started;
   for (const stroke of done) {

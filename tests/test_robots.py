@@ -581,3 +581,82 @@ def test_real_daemon_keeps_media_so_dances_have_sound(monkeypatch):
     daemon.process = None  # let it "start" again
     daemon.start(simulate=True)
     assert "--no-media" in captured["cmd"] and "--mockup-sim" in captured["cmd"]
+
+
+class _SleepyMini(_FakeMini):
+    def __init__(self) -> None:
+        super().__init__()
+        self.woken = 0
+
+    def wake_up(self) -> None:
+        self.woken += 1
+
+    def goto_sleep(self) -> None:
+        pass
+
+
+def _control_only(reachy):
+    """Run just Reachy's control loop (the telemetry loop would look for a real daemon)."""
+    import threading
+
+    thread = threading.Thread(target=reachy._control_loop, daemon=True)
+    thread.start()
+    return thread
+
+
+def _until(condition, seconds=2.0):
+    import time
+
+    end = time.monotonic() + seconds
+    while not condition() and time.monotonic() < end:
+        time.sleep(0.02)
+    return condition()
+
+
+def test_start_wakes_reachy_only_if_it_is_asleep():
+    """2026-11-29: the user had to go to Perform and press Wake before each game.
+    Start on the Spells page now wakes Reachy, unless it is awake already."""
+    from orchestra.robots.reachy import Reachy
+
+    reachy = Reachy()
+    reachy.status, reachy.port = {"state": "running"}, 1
+    reachy._mini = fake = _SleepyMini()
+    reachy.connected = True
+    thread = _control_only(reachy)
+    try:
+        reachy.present = {"control_mode": "enabled"}  # Awake already: left alone.
+        reachy.wake_if_asleep()
+        assert _until(lambda: reachy._wake_wanted_until == 0.0)
+        assert fake.woken == 0
+
+        reachy.present = {"control_mode": "disabled"}  # Asleep: woken, torque on first.
+        reachy.wake_if_asleep()
+        assert _until(lambda: fake.woken == 1)
+        assert fake.enabled is True
+    finally:
+        reachy._stop.set()
+        thread.join(timeout=2)
+
+
+def test_start_before_reachy_is_connected_wakes_it_once_it_is():
+    from orchestra.robots.reachy import Reachy
+
+    reachy = Reachy()
+    reachy.status, reachy.port = {"state": "running"}, 1
+    reachy._mini = fake = _SleepyMini()
+    reachy.connected = True
+    reachy.present = None  # Its state not known yet.
+    reachy.wake_if_asleep()
+    thread = _control_only(reachy)
+    try:
+        import time
+
+        time.sleep(0.2)
+        assert fake.woken == 0  # Waits to know whether it is asleep...
+        reachy.present = {"control_mode": "disabled"}
+        assert _until(lambda: fake.woken == 1)  # ...then wakes it.
+        reachy.sleep()  # Sleep, by hand, cancels any wake still wanted.
+        assert reachy._wake_wanted_until == 0.0
+    finally:
+        reachy._stop.set()
+        thread.join(timeout=2)
