@@ -33,8 +33,8 @@ export const FRAME_H = 270;
 // from before 2, the wand finder's and tracker's saved numbers are dropped;
 // from before 3, the mocap wands set by Streaming ID (wands are now found by
 // their shape, and an ID set for one room's wand held back the other's).
-const SETTINGS_VERSION = 3;
-const REAL_RETRY_MS = 3000; // How often the page asks again for the real drones while they are missing.
+const SETTINGS_VERSION = 4;
+const REAL_RETRY_MS = 3000; // How often the page asks again for the real robots while any is missing.
 // A round is recorded (the dashboard's flight recorder) from Start until its
 // drone is down: on the ground this long, or at most RECORD_TAIL_MS after the round.
 const RECORD_LANDED_MS = 2000;
@@ -43,6 +43,8 @@ const LOG_STATE_MS = 100; // The page's own state goes into the recording this o
 const FLYING = ["takeoff", "flight", "flip", "reverse", "landing"];
 
 export type WandSource = "mocap" | "camera";
+
+export type HoopFlip = "off" | "after" | "through";
 
 export interface SpellSettings {
   version: number;
@@ -56,6 +58,15 @@ export interface SpellSettings {
   // body (a straight pass); hoop II's or III's null: the same as hoop I.
   hoops: [number | null, number | null, number | null];
   gitaSpin: boolean; // When the drone is back from a hoop, Gita does a little spin.
+  // A flip at the hoop, battery allowing (50% or more): none, onward once
+  // through it (then home), or through the hoop itself.
+  hoopFlip: HoopFlip;
+  // Gita turns in place while this page is open (the hoop rides on it, so the
+  // drone has a turning hoop to fly through), this fast (degrees a second).
+  // Off since 2026-11-29: the user wants the hoop still for the drone's two
+  // passes (out and back), and Gita to spin only after them (gitaSpin).
+  gitaTurn: boolean;
+  gitaTurnRate: number;
   tutorial: boolean; // At Start, Reachy explains the game (about 30 s).
   window: number; // Seconds to cast together.
   debug: boolean; // Show what the wand finder sees.
@@ -73,6 +84,9 @@ const DEFAULTS: SpellSettings = {
   drone: true,
   hoops: [null, null, null],
   gitaSpin: true,
+  hoopFlip: "after",
+  gitaTurn: false,
+  gitaTurnRate: 15,
   tutorial: true,
   window: 3,
   debug: false,
@@ -89,6 +103,8 @@ function loadSettings(): SpellSettings {
     const tuned = version >= 2;
     const mocap = { ...DEFAULTS.mocap, ...saved.mocap };
     if (version < 3) mocap.wands = [...DEFAULTS.mocap.wands];
+    // (Saves from before version 4 had Gita turning all the time: off now.)
+    if (version < 4) saved.gitaTurn = false;
     // (Saves from before the players button had a camera-only "practice"; it is dropped.)
     const { practice: _practice, ...kept } = saved;
     return {
@@ -220,8 +236,9 @@ class SpellEngine {
     if (this.users === 1) {
       this.frame = requestAnimationFrame(this.loop);
       this.startSource();
-      // The spells fly the real drones: connect them, and keep trying while
-      // this page is open (a controller plugged in later is found too).
+      // This page uses the real robots only, never a simulator: the drone, Gita
+      // and Reachy, connected, and kept trying while it is open (a controller
+      // plugged in later is found too).
       this.keepReal();
       this.realTimer = window.setInterval(() => this.keepReal(), REAL_RETRY_MS);
     }
@@ -237,13 +254,15 @@ class SpellEngine {
     }
   }
 
-  // Asks the server to use the real drones whenever it is on the simulator,
-  // and (once a page visit) to have Reachy ready to explain the game.
+  // Asks the server to use the real robots whenever any is on a simulator
+  // (the drone, Gita, Reachy), and (once a page visit) to have Reachy ready to
+  // explain the game.
   private keepReal() {
-    const drones = live.state?.drones;
-    if (this.settings.drone && live.connected && drones && drones.kind !== "usb") {
-      live.send({ type: "spells.drone", action: "connect" });
-    }
+    const state = live.state;
+    const reachy = state?.reachy.daemon;
+    const simulated =
+      state?.drones.kind !== "usb" || state?.gita.link.kind === "sim" || !reachy?.found || !!reachy?.simulated;
+    if (live.connected && state && simulated) live.send({ type: "spells.connect" });
     if (this.settings.tutorial && live.connected && !this.prepared) {
       this.prepared = true;
       live.send({ type: "spells.tutorial", action: "prepare" });
@@ -865,7 +884,7 @@ class SpellEngine {
     else if (outcome.kind === "perform") this.droneSay({ action: "cast", shapes, players: this.settings.players });
     else if (outcome.kind === "goal" || outcome.kind === "victory") {
       const level = SPELLS[shapes[0]]?.level ?? 1;
-      this.droneSay({ action: "hoop", level, body: this.hoopBody(level), spin: this.settings.gitaSpin });
+      this.droneSay({ action: "hoop", level, body: this.hoopBody(level), spin: this.settings.gitaSpin, flip: this.settings.hoopFlip });
       if (outcome.kind === "victory") this.droneSay({ action: "land", after: true });
     }
   }

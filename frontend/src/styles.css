@@ -3581,3 +3581,33 @@ kbd {
   padding-top: 0;
   border-top: 0;
 }
+
+.hoop-flip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.test-recording {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  color: var(--ink-2);
+  font-size: 13px;
+}
+
+.test-recording.on {
+  color: var(--ink);
+}
+
+.test-recording .rec-dot {
+  animation: rec-pulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .test-recording .rec-dot {
+    animation: none;
+  }
+}

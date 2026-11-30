@@ -3,8 +3,8 @@ import "@fontsource/cinzel/latin-700.css";
 import "@fontsource/cormorant-garamond/latin-500-italic.css";
 import "@fontsource/cormorant-garamond/latin-600.css";
 import { useEffect, useId, useRef, useState, type PointerEvent, type ReactNode } from "react";
-import { live } from "../live";
-import { FRAME_H, FRAME_W, spells, useSpells, type WandSource } from "../spells/engine";
+import { live, useLive } from "../live";
+import { FRAME_H, FRAME_W, type HoopFlip, spells, useSpells, type WandSource } from "../spells/engine";
 import { type BodyInfo, type Facing, isWand } from "../spells/mocap";
 import * as fx from "../spells/fx";
 import type { Outcome } from "../spells/game";
@@ -1117,9 +1117,11 @@ function SettingsPanel({ onClose }: { onClose: () => void }) {
         </label>
         <DroneBodies />
         <HoopBodies />
+        <HoopFlipChoice />
+        <GitaTurnChoice />
         <label className="row check">
           <input type="checkbox" checked={st.gitaSpin} onChange={(event) => s.update({ gitaSpin: event.target.checked })} />
-          Gita spins once when the drone is back from a hoop
+          Gita spins once the drone has been through the hoop and back
         </label>
         <label className="row check">
           <input type="checkbox" checked={st.tutorial} onChange={(event) => s.update({ tutorial: event.target.checked })} />
@@ -1355,9 +1357,140 @@ function StartScreen({
   );
 }
 
+// A flip at the hoop: after it (onward, away from the casters, then home), or
+// through it. Only from 50% battery; a flip through it only when the drone
+// faces the way through (a flip goes only front, back, left or right).
+const HOOP_FLIPS: { value: HoopFlip; label: string; title: string }[] = [
+  { value: "off", label: "No flip", title: "Through the hoop and back, no flip" },
+  { value: "after", label: "Flip after it", title: "Through the hoop, a flip onward beyond it, then back home" },
+  {
+    value: "through",
+    label: "Flip through it",
+    title: "Hovers just before the hoop and flips through it (aimed from one measured flip; it may clip the hoop)",
+  },
+];
+
+function HoopFlipChoice() {
+  const s = useSpells(4);
+  return (
+    <div className="row hoop-flip">
+      <span>Flip at the hoop (needs 50% battery)</span>
+      <Segmented label="Flip at the hoop" value={s.settings.hoopFlip} options={HOOP_FLIPS} onChange={(hoopFlip) => s.update({ hoopFlip })} />
+    </div>
+  );
+}
+
+// Whether the real Gita is turning: the page connects it, but a dashboard
+// restart leaves the simulator in, which turns while the real one stands still.
+function gitaTurnStatus(gita: NonNullable<typeof live.state>["gita"]): string {
+  if (gita.stopped) return "Gita is stopped: clear the stop to let it turn.";
+  if (gita.link.kind === "sim") {
+    return gita.linkError ? `The real Gita cannot be reached: ${gita.linkError}` : "Connecting the real Gita…";
+  }
+  if (!gita.link.ok) return `The real Gita is not answering: ${gita.link.detail}`;
+  return gita.turning ? "The real Gita is turning." : "The real Gita is connected; it starts turning in a moment.";
+}
+
+// Gita turns in place while the Spells page is open, the hoop riding on it.
+function GitaTurnChoice() {
+  const s = useSpells(4);
+  const st = s.settings;
+  const gita = live.state?.gita;
+  return (
+    <>
+      <label className="row check">
+        <input type="checkbox" checked={st.gitaTurn} onChange={(event) => s.update({ gitaTurn: event.target.checked })} />
+        Gita turns in place while this page is open (the hoop rides on it)
+      </label>
+      {gita && st.gitaTurn && <p className="test-hint">{gitaTurnStatus(gita)}</p>}
+      {st.gitaTurn && (
+        <Slider
+          label="Gita's turn"
+          value={st.gitaTurnRate}
+          min={5}
+          max={40}
+          step={1}
+          format={(v) => `${v}°/s (a turn in ${Math.round(360 / v)} s)`}
+          onChange={(v) => s.update({ gitaTurnRate: v })}
+        />
+      )}
+    </>
+  );
+}
+
 // ---------------------------------------------------------------- Developer: test flights
 
 const FLYING = ["takeoff", "flight"];
+
+const minutes = (seconds: number) => {
+  const s = Math.max(0, Math.floor(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+
+// The developer page always records: it starts the flight recorder when it
+// opens (unless a recording is going already), and stops the one it started
+// when it closes. Stop recording saves it (it is then in Replays).
+function DevRecording() {
+  const { state } = useLive(4);
+  const recording = state?.recording;
+  const startedHere = useRef(false);
+  const [saved, setSaved] = useState<string | null>(null);
+
+  useEffect(() => {
+    let decided = false;
+    const id = window.setInterval(() => {
+      const known = live.state;
+      if (decided || !live.connected || !known) return;
+      decided = true;
+      if (known.recording && !known.recording.on && !known.replay) {
+        live.send({ type: "recording.start" });
+        startedHere.current = true;
+      }
+    }, 300);
+    return () => {
+      window.clearInterval(id);
+      if (startedHere.current && live.state?.recording?.on) live.send({ type: "recording.stop" });
+    };
+  }, []);
+
+  if (!recording) return <p className="test-recording">Recording is not available on this server.</p>;
+  if (recording.on) {
+    return (
+      <div className="test-recording on">
+        <span className="rec-dot" aria-hidden="true" />
+        <span>
+          Recording {recording.file}
+          {recording.since != null ? ` · ${minutes(live.now() - recording.since)}` : ""}
+        </span>
+        <button
+          className="arcane-button"
+          onClick={() => {
+            setSaved(recording.file);
+            live.send({ type: "recording.stop" });
+          }}
+        >
+          Stop recording
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="test-recording">
+      <span>{saved ? `Saved ${saved}: it is in Replays.` : "Not recording."}</span>
+      <button
+        className="arcane-button"
+        disabled={!!state?.replay}
+        onClick={() => {
+          setSaved(null);
+          startedHere.current = true;
+          live.send({ type: "recording.start" });
+        }}
+      >
+        Record again
+      </button>
+    </div>
+  );
+}
 
 // Every spell the drone flies, as the table of them: click one and the real
 // drone flies it, no wands needed. Leviosa and Land, each spell cast alone,
@@ -1371,17 +1504,6 @@ function TestFlights({ onClose }: { onClose: () => void }) {
   const fly = (message: Record<string, unknown>) => live.send({ type: "spells.drone", ...message });
   const cast = (shapes: string[]) => fly({ action: "cast", shapes, players: 2 });
 
-  // The real drone, whatever the game's Drone switch says (as the game does when it is on).
-  useEffect(() => {
-    const connect = () => {
-      const d = live.state?.drones;
-      if (live.connected && d && d.kind !== "usb") fly({ action: "connect" });
-    };
-    connect();
-    const id = window.setInterval(connect, 3000);
-    return () => window.clearInterval(id);
-  }, []);
-
   const why = !real ? "Connecting to the real drone…" : !up ? "Take off first (Leviosa)" : undefined;
   return (
     <div className="test-flights">
@@ -1394,6 +1516,7 @@ function TestFlights({ onClose }: { onClose: () => void }) {
           Back to the game
         </button>
       </div>
+      <DevRecording />
       <div className="test-status" aria-live="polite">
         <DroneLine regardless />
         {sp?.doing && <p>Flying: {sp.doing}</p>}
@@ -1479,8 +1602,12 @@ function TestFlights({ onClose }: { onClose: () => void }) {
 
       <section className="test-section" aria-label="Hoops">
         <h3>Through the hoops</h3>
+        <HoopFlipChoice />
+        <GitaTurnChoice />
         <p className="test-hint">
-          {s.settings.gitaSpin ? "Gita spins when the drone is back from a hoop." : "Gita's spin after a hoop is off (Settings)."}
+          {s.settings.gitaSpin
+            ? "Gita spins once the drone has been through the hoop and back."
+            : "Gita's spin after a hoop is off (Settings)."}
         </p>
         <div className="test-row">
           {GOAL_SHAPES.map((shape, i) => {
@@ -1492,7 +1619,7 @@ function TestFlights({ onClose }: { onClose: () => void }) {
                 className="test-spell"
                 disabled={!!why}
                 title={why}
-                onClick={() => fly({ action: "hoop", level, body, spin: s.settings.gitaSpin })}
+                onClick={() => fly({ action: "hoop", level, body, spin: s.settings.gitaSpin, flip: s.settings.hoopFlip })}
               >
                 <Glyph shape={shape} size={36} />
                 <b>
@@ -1519,6 +1646,25 @@ export function Spells({ onLeaderboard }: { onLeaderboard: () => void }) {
   useEffect(() => {
     spells.attach();
     return () => spells.detach();
+  }, []);
+
+  // Gita turns in place while this page is open (the hoop rides on it). Asked
+  // every second: the server stops it 3 s after the last ask, so a closed tab
+  // or a lost connection stops it too.
+  useEffect(() => {
+    let was = false;
+    const ask = () => {
+      const on = spells.settings.gitaTurn;
+      if (on && live.connected) live.send({ type: "spells.gita", action: "turn", rate: spells.settings.gitaTurnRate });
+      else if (was && live.connected) live.send({ type: "spells.gita", action: "stop" });
+      was = on;
+    };
+    ask();
+    const id = window.setInterval(ask, 1000);
+    return () => {
+      window.clearInterval(id);
+      live.send({ type: "spells.gita", action: "stop" });
+    };
   }, []);
 
   const fullScreen = () => {

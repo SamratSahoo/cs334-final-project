@@ -303,6 +303,10 @@ class Hub:
             self._handle_drones(kind, message)
         elif kind == "spells.drone":
             engine.spell_drone(message)
+        elif kind == "spells.gita":
+            engine.spell_gita(message)
+        elif kind == "spells.connect":
+            engine.spells_connect()
         elif kind == "spells.tutorial":
             engine.spell_tutorial(message)
         elif kind == "spells.log":

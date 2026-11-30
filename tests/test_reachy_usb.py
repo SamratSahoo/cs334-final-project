@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
 from orchestra.robots import reachy as reachy_module
-from orchestra.robots.reachy import NO_MOTORS_HELP, NO_USB_HELP, Reachy, reachy_usb_present
+from orchestra.robots.reachy import NO_MOTORS_HELP, NO_USB_HELP, PORT_BUSY_HELP, Reachy, reachy_usb_present
 
 
 def test_reachys_board_is_told_apart_from_the_drone_controller(monkeypatch):
@@ -96,3 +96,57 @@ def test_motors_without_power_say_so_and_the_daemon_tries_again_until_they_answe
     finally:
         reachy.stop()
         daemon.server.shutdown()
+
+
+def test_a_busy_port_says_so_and_the_daemon_tries_again_until_it_connects(monkeypatch):
+    """2026-11-29 20:55: a second daemon had Reachy's port open when this one
+    started; that one quit, but this one stayed in error with the port free."""
+    daemon = StuckDaemon("Device or resource busy")
+    monkeypatch.setattr(reachy_module, "DAEMON_PORTS", (daemon.port,))
+    monkeypatch.setattr(reachy_module, "MOTOR_RETRY_SECONDS", 0.2)
+    reachy = Reachy()
+    reachy.start()
+    try:
+        end = time.monotonic() + 3
+        while len(daemon.started) < 2 and time.monotonic() < end:
+            time.sleep(0.05)
+        assert reachy.snapshot()["daemon"]["error"] == PORT_BUSY_HELP
+        assert len(daemon.started) >= 2
+        assert set(daemon.started) == {"/api/daemon/start?wake_up=false"}  # Started, never woken.
+    finally:
+        reachy.stop()
+        daemon.server.shutdown()
+
+
+def test_starting_the_daemon_from_two_threads_at_once_starts_one(monkeypatch):
+    """Opening the Spells page starts the daemon from two threads at once (the
+    tutorial's prepare and use_real). Both used to find none and start one each:
+    the two fought over Reachy's serial port, and the one left was in error."""
+
+    class SlowToStart:
+        """Like DaemonProcess: Popen takes a moment, and running is set after it."""
+
+        def __init__(self):
+            self.running = False
+            self.launched = 0
+
+        def start(self, simulate):
+            if self.running:
+                return
+            time.sleep(0.05)
+            self.launched += 1
+            self.running = True
+
+    def no_daemon_yet(ports=None):
+        time.sleep(0.05)  # Each probe takes a moment, and a new daemon is not answering yet.
+        return None
+
+    monkeypatch.setattr(reachy_module, "find_daemon", no_daemon_yet)
+    reachy = Reachy()
+    reachy.daemon = SlowToStart()
+    threads = [threading.Thread(target=reachy.start_daemon, args=(False,)) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert reachy.daemon.launched == 1

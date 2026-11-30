@@ -66,6 +66,16 @@ NO_MOTORS_HELP = (
     "powers only its electronics, not its motors). It connects by itself within a few seconds of the motors "
     "getting power."
 )
+# Reachy's serial port was already open in another program when the daemon
+# started (2026-11-29: a second daemon the dashboard launched at the same
+# moment, which then quit when port 8100 was taken). The daemon stays in error
+# after the port frees up, so it is started again every few seconds.
+PORT_BUSY = "Device or resource busy"
+PORT_BUSY_HELP = (
+    "Another program had Reachy's USB port open when its daemon started (often a second Reachy daemon, or the "
+    "Reachy Mini desktop app). Close it if one is open: Reachy connects by itself within a few seconds of the "
+    "port coming free."
+)
 NO_USB_HELP = (
     "Reachy is not showing up on this laptop's USB: nothing with Reachy Mini's board (1a86:55d3) is plugged in "
     "as far as macOS can tell. Make sure Reachy's own power supply is plugged in and switched on (without it the "
@@ -83,6 +93,8 @@ def daemon_error(error: object) -> str | None:
         return NO_USB_HELP
     if NO_MOTORS in text:
         return NO_MOTORS_HELP
+    if PORT_BUSY in text:
+        return PORT_BUSY_HELP
     return text or None
 
 
@@ -332,6 +344,10 @@ class Reachy:
         self._wake_wanted_until = 0.0  # time.monotonic() until which a wake, if asleep, is wanted.
         self._mini = None
         self._jobs: queue.Queue = queue.Queue()
+        self._real_lock = threading.Lock()  # One swap to the real Reachy at a time.
+        # One daemon start at a time: the Spells page starts it from two threads
+        # at once, and two daemons fight over Reachy's serial port.
+        self._start_lock = threading.Lock()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
 
@@ -401,21 +417,47 @@ class Reachy:
         self._jobs.put(("cancel", None))
 
     def start_daemon(self, simulate: bool) -> None:
-        existing = find_daemon()
-        if existing:
-            self.message = f"Using the daemon already running on port {existing[0]}"
-            return
-        self.error = None
-        try:
-            self.daemon.start(simulate)
-            self.message = "Starting the daemon"
-        except OSError as exc:
-            self.error = f"Could not start the daemon: {exc}"
+        with self._start_lock:
+            # (A daemon started a moment ago may not answer yet; daemon.start then
+            # sees it running and starts no second one.)
+            existing = find_daemon()
+            if existing:
+                self.message = f"Using the daemon already running on port {existing[0]}"
+                return
+            self.error = None
+            try:
+                self.daemon.start(simulate)
+                self.message = "Starting the daemon"
+            except OSError as exc:
+                self.error = f"Could not start the daemon: {exc}"
 
     def stop_daemon(self) -> None:
         self.mode = "off"
         self._disconnect()
         self.daemon.stop()
+
+    def use_real(self) -> None:
+        """The Spells page uses the real Reachy only: start its daemon if none
+        runs, and swap a simulated one this dashboard started for the real one.
+        On a thread of its own (stopping a daemon can take seconds), one at a time."""
+        if self._real_lock.locked():
+            return
+
+        def swap() -> None:
+            with self._real_lock:
+                status = self.status or {}
+                simulated = bool(status.get("mockup_sim_enabled") or status.get("simulation_enabled"))
+                if self.status is None and not self.daemon.running:
+                    self.start_daemon(False)
+                elif simulated and self.daemon.running:
+                    self.message = "Swapping the simulated Reachy for the real one"
+                    self.stop_daemon()
+                    self.start_daemon(False)
+                elif simulated:
+                    self.message = (f"A simulated Reachy daemon this dashboard did not start runs on port {self.port}: "
+                                    "stop it to use the real Reachy")
+
+        threading.Thread(target=swap, name="reachy-real", daemon=True).start()
 
     # From the engine's tick.
 
@@ -505,8 +547,9 @@ class Reachy:
                 if reachy_usb_present():
                     self.message = "Reachy is plugged in now: starting it"
                     http_post(f"http://127.0.0.1:{self.port}/api/daemon/start?wake_up=false")
-            elif NO_MOTORS in error and time.monotonic() >= retry_at:
-                # Started before its motors had power: try again until they answer.
+            elif (NO_MOTORS in error or PORT_BUSY in error) and time.monotonic() >= retry_at:
+                # Started before its motors had power, or while something else had
+                # its port open: try again until it connects.
                 retry_at = time.monotonic() + MOTOR_RETRY_SECONDS
                 http_post(f"http://127.0.0.1:{self.port}/api/daemon/start?wake_up=false")
             state = http_json(f"http://127.0.0.1:{self.port}/api/state/full")

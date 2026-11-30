@@ -32,6 +32,7 @@ still work on the path, with Path.flip, for a drone with lift to spare.)
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -53,13 +54,21 @@ HOP_SECONDS = 1.6
 
 Point = tuple[float, float, float]  # (right, up, forward)
 
-# The two upright planes a shape can stand in, each named by the way it faces
-# (its normal). The spellbook names them as the casters do, Z up: the XZ plane
-# faces the casters (right and up), the YZ plane is side-on to them (forward
-# and up). Nothing is flown flat: a level shape at the casters' eye height
-# looks to them like sliding about (the Slalom, 2026-11-29).
+# Every shape faces the casters: it stands upright, square to the line from
+# them to the drone (the hoop is beyond it, on that line). The spellbook calls
+# this the XZ plane, as the casters do (Z up). Nothing is flown flat: a level
+# shape at the casters' eye height looks to them like sliding about (the
+# Slalom, 2026-11-29), and nothing side-on, which they would see edge on.
 FACING = (0.0, 0.0, 1.0)
-SIDE_ON = (1.0, 0.0, 0.0)
+
+# A flip, as measured in the Kitchen (2026-11-04): from a steady hover it
+# carried the drone about this far and dropped it this much.
+FLIP_CARRY = 0.48
+FLIP_DROP = 0.14
+# The hoop: after it, a flip onward (away from the casters, beyond the hoop),
+# then home; or a flip through the hoop itself. A flip needs height.
+HOOP_FLIPS = ("off", "after", "through")
+HOOP_FLIP_HEIGHT = 1.25  # Metres: a flip after the hoop climbs to at least this first.
 
 
 def minimum_jerk(s: float) -> float:
@@ -80,6 +89,9 @@ class Motion:
     name: str
     pieces: list[Piece]
     flips: list[tuple[float, np.ndarray]] = field(default_factory=list)  # (time, direction carried)
+    # For each flip: where the motion goes on from once it is flown (a flip
+    # that carries the drone along the path, through a hoop), else None.
+    skips: list[float | None] = field(default_factory=list)
     peak_side: float = 0.0  # The fastest it moves, m/s: sideways...
     peak_up: float = 0.0  # ...and up or down.
 
@@ -119,6 +131,7 @@ class Path:
         self.point = np.zeros(3)
         self.pieces: list[Piece] = []
         self.flips: list[tuple[float, np.ndarray]] = []
+        self.skips: list[float | None] = []
 
     def to(self, seconds: float, point: Point) -> "Path":
         a, b = self.point.copy(), np.asarray(point, float)
@@ -151,10 +164,17 @@ class Path:
             return start + shift * e + np.array((width * (1 + math.cos(theta)), height * math.sin(theta), 0.0))
         return self.curve(seconds, at)
 
-    def flip(self, carry: Point = (0.0, 0.0, 1.0)) -> "Path":
-        """Hover still, flip (carried toward `carry`), then come back to the path."""
+    def flip(self, carry: Point = (0.0, 0.0, 1.0), onto: Point | None = None, seconds: float = 0.0) -> "Path":
+        """Hover still, flip (carried toward `carry`), then come back to the path.
+        With `onto`: the flip carries the drone along the path, and it goes on
+        from there, where the flip lands it; if no flip is flown (it may not be
+        safe), it flies there instead, over `seconds`."""
         self.hold(FLIP_SETTLE)
-        self.flips.append((self.t, np.asarray(carry, float)))
+        at = self.t
+        if onto is not None:
+            self.to(seconds, onto)
+        self.flips.append((at, np.asarray(carry, float)))
+        self.skips.append(None if onto is None else self.t)
         return self.hold(FLIP_RECOVER)
 
     def polygon(self, corners: list[Point], seconds_per_side: float,
@@ -180,21 +200,22 @@ class Path:
         return self
 
     def build(self) -> Motion:
-        return Motion(self.key, self.name, self.pieces, self.flips)
+        return Motion(self.key, self.name, self.pieces, self.flips, self.skips)
 
 
-def triangle(side: float, turn: float = 0.0, plane: Point = FACING, shift: float = 0.0) -> list[Point]:
-    """A triangle standing upright, point at the top, centred on the spot:
-    the top corner first, then round to it again. In the plane facing the
-    casters (`FACING`: right and up), or side-on to them (`SIDE_ON`: forward
-    and up, moved `shift` metres away from them). Turned by `turn`, anticlockwise
-    as the casters see it (a sixth of a turn puts the point at the bottom)."""
+def triangle(side: float, turn: float = 0.0, box: bool = False, lift: float = 0.0) -> list[Point]:
+    """A triangle standing upright and facing the casters (right and up),
+    point at the top: the top corner first, then round to it again. Centred
+    on the spot by its middle, or with `box` by the middle of its height (so a
+    big one reaches no higher than it reaches lower), then raised by `lift`.
+    Turned by `turn`, anticlockwise as the casters see it (a sixth of a turn
+    puts the point at the bottom)."""
     radius = side / math.sqrt(3)
+    lift += -radius / 4 if box else 0.0
     corners = []
     for k in range(4):
         angle = math.pi / 2 + turn + 2 * math.pi * k / 3
-        across, up = radius * math.cos(angle), radius * math.sin(angle)
-        corners.append((across, up, 0.0) if plane == FACING else (0.0, up, across + shift))
+        corners.append((radius * math.cos(angle), radius * math.sin(angle) + lift, 0.0))
     return corners
 
 
@@ -212,10 +233,11 @@ def _build() -> dict[str, Motion]:
     # A spell cast alone (two players).
     m["hline"] = Path("hline", "Moves left and right").to(1.4, (0.4, 0, 0)).to(2.2, (-0.4, 0, 0)).to(1.4, (0, 0, 0))
     m["vline"] = Path("vline", "Moves up and down").to(1.3, (0, 0.3, 0)).to(2.2, (0, -0.3, 0)).to(1.3, (0, 0, 0))
-    # The triangles stand upright: their slanted sides are paced by how fast
-    # the drone climbs (0.5 m/s at most), not by how fast it slides.
-    small = triangle(0.6)
-    m["triangle"] = Path("triangle", "Flies a triangle").to(1.4, small[0]).polygon(small[1:], 2.0).to(1.4, (0, 0, 0))
+    # The triangles face the casters, about a metre across so they read from
+    # where the casters stand. Their slanted sides are paced by how fast the
+    # drone climbs (0.5 m/s at most), not by how fast it slides.
+    small = triangle(0.9, box=True)
+    m["triangle"] = Path("triangle", "Flies a triangle").to(1.6, small[0]).polygon(small[1:], 3.0).to(1.6, (0, 0, 0))
     m["circle"] = Path("circle", "Loops the loop").loop(5.0, 0.3, 0.2)
 
     # Two of the same (and one player's spells): bigger and bolder.
@@ -228,32 +250,42 @@ def _build() -> dict[str, Motion]:
         bob.to(3.4, (0, level, 0))
     m["vline+vline"] = bob.to(1.7, (0, 0, 0))
     # Point up, then turned a sixth of a turn to point down: a star, drawn in the air.
-    big, turned = triangle(0.8), triangle(0.8, turn=math.pi / 3)
-    m["triangle+triangle"] = (Path("triangle+triangle", "Triangle Spin").to(1.8, big[0]).polygon(big[1:], 2.6)
-                              .to(1.5, turned[0]).polygon(turned[1:], 2.6).to(1.5, (0, 0, 0)))
+    big, turned = triangle(0.95), triangle(0.95, turn=math.pi / 3)
+    m["triangle+triangle"] = (Path("triangle+triangle", "Triangle Spin").to(2.1, big[0]).polygon(big[1:], 3.1)
+                              .to(1.6, turned[0]).polygon(turned[1:], 3.1).to(1.6, (0, 0, 0)))
     m["circle+circle"] = Path("circle+circle", "Double Loop").loop(12.0, 0.35, 0.25, turns=2)
 
     # Two different spells.
     m["hline+vline"] = Path("hline+vline", "Figure Eight").curve(10.0, _sideways_eight(0.5, 0.22))
-    weave = triangle(0.7)
+    weave = triangle(0.9, box=True)
     m["hline+triangle"] = (Path("hline+triangle", "Slalom").to(1.6, weave[0])
-                           .polygon(weave[1:], 3.8, weave=0.1).to(1.6, (0, 0, 0)))
+                           .polygon(weave[1:], 4.6, weave=0.1).to(1.6, (0, 0, 0)))
     m["circle+hline"] = (Path("circle+hline", "Barrel Roll").to(1.4, (-0.3, 0, 0))
                          .loop(6.0, 0.25, 0.2, travel=(0.4, 0, 0)).to(2.0, (0, 0, 0)))
-    # Side-on to the casters, its near corner straight below the spot, so
-    # it never comes nearer them: up and away to its peak, down, out, and up.
-    climb = triangle(0.7, plane=SIDE_ON, shift=0.35)
-    m["triangle+vline"] = (Path("triangle+vline", "Rising Triangle").to(1.6, climb[0])
-                           .polygon(climb[1:], 2.3).to(1.6, (0, 0, 0)))
+    # A triangle, then the same again higher up.
+    low, high = triangle(0.8, box=True, lift=-0.16), triangle(0.8, box=True, lift=0.16)
+    m["triangle+vline"] = (Path("triangle+vline", "Rising Triangle").to(1.6, low[0]).polygon(low[1:], 2.8)
+                           .to(1.4, high[0]).polygon(high[1:], 2.8).to(1.8, (0, 0, 0)))
     m["circle+vline"] = (Path("circle+vline", "Pop Loop").to(1.1, (0, 0.3, 0)).loop(5.0, 0.3, 0.2)
                          .to(1.4, (0, 0, 0)))
-    trick = triangle(0.7)
+    trick = triangle(0.9, box=True)
     m["circle+triangle"] = (Path("circle+triangle", "Trick Triangle").to(1.6, trick[0])
-                            .polygon(trick[1:], 2.3, loop_at=1).to(1.6, (0, 0, 0)))
+                            .polygon(trick[1:], 3.0, loop_at=1).to(1.6, (0, 0, 0)))
 
-    # A hoop: out through it, away from the casters, and back.
-    m["hoop"] = Path("hoop", "Flies through the hoop").to(3.2, (0, 0, 1.2)).hold(0.6).to(3.2, (0, 0, 0))
-    return {key: path.build() for key, path in m.items()}
+    built = {key: path.build() for key, path in m.items()}
+    built["hoop"] = straight_pass("Flies through the hoop")
+    return built
+
+
+def straight_pass(name: str, flip: str = "off") -> Motion:
+    """A hoop with no rigid body to fly through: out, away from the casters,
+    and back; with a flip, onward, at the far end."""
+    path = Path("hoop", name).to(3.2, (0, 0, 1.2))
+    if flip in ("after", "through"):
+        path.flip((0.0, 0.0, 1.0))
+    else:
+        path.hold(0.6)
+    return path.to(3.2, (0, 0, 0)).build()
 
 
 MOTIONS: dict[str, Motion] = _build()
@@ -272,24 +304,49 @@ def _seconds_for(distance: float, speed: float) -> float:
 
 
 def through_hoop(name: str, origin: np.ndarray, right: np.ndarray, forward: np.ndarray,
-                 centre: np.ndarray, normal: np.ndarray) -> Motion:
+                 centre: np.ndarray, normal: np.ndarray, flip: str = "off") -> Motion:
     """The path through a hoop at centre, square to normal (room, Y up),
-    for a drone hovering at origin, in the stage frame Performance flies."""
+    for a drone hovering at origin, in the stage frame Performance flies.
+
+    With flip "after": beyond the hoop, a flip onward (away from it), then
+    back through and home. With "through": it hovers just before the hoop,
+    a little high, and flips through it, aimed so that a flip's measured carry
+    and drop take it through the middle; then on beyond, and back as ever."""
     normal = np.asarray(normal, float) / max(1e-9, float(np.linalg.norm(normal)))
     centre = np.asarray(centre, float)
     if float(normal @ (origin - centre)) < 0:
         normal = -normal  # Approach from the drone's side.
     near, far = centre + normal * HOOP_APPROACH, centre - normal * HOOP_APPROACH
+    up = np.array((0.0, 1.0, 0.0))
 
     def stage_of(point: np.ndarray) -> tuple[float, float, float]:
         d = point - origin
         return (float(d @ right), float(d[1]), float(d @ forward))
 
+    def way(direction: np.ndarray) -> tuple[float, float, float]:
+        return (float(direction @ right), float(direction[1]), float(direction @ forward))
+
     a, b = stage_of(near), stage_of(far)
     reach = float(np.linalg.norm(near - origin))
     path = Path("hoop", name)
     path.to(_seconds_for(reach, HOOP_SPEED), a)
-    path.to(_seconds_for(2 * HOOP_APPROACH, HOOP_THROUGH_SPEED), b).hold(0.5)
+    if flip == "through":
+        before = centre + normal * FLIP_CARRY / 2 + up * FLIP_DROP / 2
+        lands = centre - normal * FLIP_CARRY / 2 - up * FLIP_DROP / 2
+        path.to(_seconds_for(float(np.linalg.norm(before - near)), HOOP_THROUGH_SPEED), stage_of(before))
+        path.flip(way(-normal), onto=stage_of(lands),
+                  seconds=_seconds_for(float(np.linalg.norm(lands - before)), HOOP_THROUGH_SPEED))
+        path.to(_seconds_for(float(np.linalg.norm(far - lands)), HOOP_THROUGH_SPEED), b).hold(0.5)
+    else:
+        path.to(_seconds_for(2 * HOOP_APPROACH, HOOP_THROUGH_SPEED), b).hold(0.5)
+        if flip == "after":
+            rise = max(0.0, HOOP_FLIP_HEIGHT - float(far[1]))  # A low hoop: up to flip height first.
+            climb = _seconds_for(rise, HOOP_THROUGH_SPEED)
+            if rise > 0.01:
+                path.to(climb, stage_of(far + up * rise))
+            path.flip(way(-normal))  # Onward, away from the hoop.
+            if rise > 0.01:
+                path.to(climb, b)
     path.to(_seconds_for(2 * HOOP_APPROACH, HOOP_THROUGH_SPEED), a)
     path.to(_seconds_for(reach, HOOP_SPEED), (0.0, 0.0, 0.0))
     return path.build()
@@ -370,6 +427,27 @@ class Performance:
             return carry / max(1e-9, float(np.linalg.norm(carry)))
         return None
 
+    def flip_flown(self) -> None:
+        """The flip due was flown: where it carries the drone along the path
+        (through a hoop), the path goes on from where it lands."""
+        skips = self.motion.skips
+        skip = skips[self.flips_done] if self.flips_done < len(skips) else None
+        self.flips_done += 1
+        self.waiting_since = None
+        if skip is not None:
+            self.clock = max(self.clock, skip)
+
+    def flip_skipped(self) -> None:
+        """The flip due was not flown: the path goes on without it."""
+        self.flips_done += 1
+        self.waiting_since = None
+
+    @property
+    def carries_along(self) -> bool:
+        """The flip due carries the drone along the path (through a hoop)."""
+        skips = self.motion.skips
+        return self.flips_done < len(skips) and skips[self.flips_done] is not None
+
     @property
     def done(self) -> bool:
         return self.clock >= self.motion.seconds and self.flips_done >= len(self.motion.flips)
@@ -397,3 +475,300 @@ def stage(drone: np.ndarray, casters: list[np.ndarray], fallback: np.ndarray) ->
         forward = forward / size if size > 1e-6 else np.array((0.0, 0.0, 1.0))
     # Right, seen from behind the casters: forward x up.
     return np.array((-forward[2], 0.0, forward[0])), forward
+
+
+# ---------------------------------------------------------------- A turning hoop
+
+# Through a hoop that turns: it rides on Gita, which turns in place while the
+# Spells page is open (2026-11-29). The drone waits beside it, outside the
+# ring's sweep, until the hoop is about to face it; flies straight through its
+# centre (following the centre as it moves), timed so the hoop faces it as it
+# crosses; waits on the far side, outside the sweep, until the hoop faces it
+# again (half a turn later: a ring has two faces); flies back through it the
+# same way; and home.
+HOOP_STILL = math.radians(3.0)  # rad/s: a hoop turning slower than this counts as still.
+HOOP_SWEEP_CLEAR = 0.4  # Metres the drone keeps outside the ring's sweep, waiting and going round.
+HOOP_RADIUS = 0.35  # Metres: a ring's radius when it is not known (hoop 58 measured 0.32).
+HOOP_GO_WITHIN = math.radians(8.0)  # It goes when the hoop will face it, at the crossing, to within this...
+HOOP_ABORT = math.radians(25.0)  # ...and turns back, before the sweep, if it will be further off than this.
+HOOP_WAIT_EXTRA = 4.0  # Seconds beyond half a turn it waits before giving up.
+# The pass is timed as it goes: until the drone reaches the ring's sweep, the
+# path speeds up or slows down (within these) so that the drone itself, not
+# its target, crosses as the hoop faces it. On 2026-11-29 the drone ran ahead
+# of its target and crossed 0.4-0.7 s early, the hoop 32-37 degrees off square.
+HOOP_RETIME = (0.6, 1.6)
+
+
+def _level_yaw(v) -> float:
+    """Which way a direction points, about the vertical (0 along +z, + toward +x)."""
+    return math.atan2(float(v[0]), float(v[2]))
+
+
+def _half_turn(a: float) -> float:
+    """An angle as the nearer of a ring's two faces sees it: within -90..90 degrees."""
+    return (a + math.pi / 2) % math.pi - math.pi / 2
+
+
+class TurnTracker:
+    """Where a hoop is and how fast it turns about the vertical, from its
+    centre and normal over the last moment or two."""
+
+    WINDOW = 1.5  # Seconds of history the rate is fitted to.
+
+    def __init__(self) -> None:
+        self.samples: deque[tuple[float, float]] = deque()
+        self.centre: np.ndarray | None = None
+        self.normal: np.ndarray | None = None
+        self.radius = HOOP_RADIUS
+        self.seen_at = -math.inf
+
+    def add(self, t: float, centre, normal, radius: float | None = None) -> None:
+        n = np.asarray(normal, float)
+        self.centre, self.normal, self.seen_at = np.asarray(centre, float), n, t
+        if radius:
+            self.radius = float(radius)
+        if math.hypot(n[0], n[2]) < 0.3:
+            return  # Lying nearly flat: its turn about the vertical is not seen.
+        doubled = 2.0 * _level_yaw(n)  # Doubled, so that its two faces count alike.
+        if self.samples:
+            last = self.samples[-1][1]
+            doubled = last + (doubled - last + math.pi) % (2 * math.pi) - math.pi
+        self.samples.append((t, doubled))
+        while self.samples and t - self.samples[0][0] > self.WINDOW:
+            self.samples.popleft()
+
+    @property
+    def rate(self) -> float:
+        """rad/s about the vertical (+: as a yaw increases), 0 until known."""
+        if len(self.samples) < 5 or self.samples[-1][0] - self.samples[0][0] < 0.5:
+            return 0.0
+        t, a = np.array(self.samples).T
+        return float(np.polyfit(t - t[0], a, 1)[0]) / 2.0
+
+    def facing(self, away: np.ndarray) -> float:
+        """How far (rad) the hoop's face is turned from square to `away`."""
+        if self.normal is None:
+            return math.pi / 2
+        return _half_turn(_level_yaw(self.normal) - _level_yaw(away))
+
+
+@dataclass
+class TurningHoop(Performance):
+    """The pass through a turning hoop and back: approach, wait, through,
+    beyond (a flip, if wanted), wait, back through, home. Its places follow
+    the hoop's centre live, and each crossing is timed to the hoop's turn."""
+
+    tracker: TurnTracker = field(default_factory=TurnTracker)
+    away: np.ndarray = field(default_factory=lambda: np.array((0.0, 0.0, -1.0)))  # From the hoop to the drone's side.
+    reach: float = 0.75  # Metres from the hoop's centre where it waits (outside the ring's sweep).
+    flip: str = "off"
+    phase: str = "approach"
+    t_phase: float = 0.0  # Motion seconds into the phase.
+    side: int = 1  # Which side of the hoop it is on: +1 its own (where it started), -1 beyond.
+    passes: int = 0  # Times through the hoop.
+    waited: float = 0.0
+    flip_state: str = "none"  # none, flown or skipped.
+    news: str | None = None  # Something for the page to say.
+    drone: np.ndarray | None = None  # Where the drone is (the fleet keeps this up to date).
+    pace_now: float = 1.0  # The pass's own retiming, while it closes on the hoop.
+    _from: np.ndarray | None = None  # Where a retreat began.
+    _last_pred: float | None = None
+
+    @classmethod
+    def make(cls, name: str, origin: np.ndarray, right: np.ndarray, forward: np.ndarray,
+             tracker: TurnTracker, flip: str = "off") -> "TurningHoop":
+        away = np.asarray(origin, float) - tracker.centre
+        away[1] = 0.0
+        size = float(np.linalg.norm(away))
+        away = away / size if size > 1e-6 else -np.asarray(forward, float)
+        motion = Motion("hoop", name, [])
+        return cls(motion, np.asarray(origin, float), right, forward, tracker=tracker, away=away,
+                   reach=max(HOOP_APPROACH, tracker.radius + HOOP_SWEEP_CLEAR),
+                   flip="after" if flip in ("after", "through") else "off")
+
+    # Where it goes.
+
+    def _height(self) -> float:
+        return float(min(1.6, max(0.7, self.tracker.centre[1])))
+
+    def _point(self, s: float) -> np.ndarray:
+        """On the line through the hoop's centre along `away`: + on the drone's own side."""
+        c = self.tracker.centre
+        return np.array((c[0] + self.away[0] * s, self._height(), c[2] + self.away[2] * s))
+
+    def _round(self, angle: float) -> np.ndarray:
+        c = self.tracker.centre
+        return np.array((c[0] + self.reach * math.sin(angle), self._height(), c[2] + self.reach * math.cos(angle)))
+
+    def _seconds(self, phase: str) -> float:
+        if phase in ("approach", "home"):
+            return _seconds_for(float(np.linalg.norm(self._point(self.reach) - self.origin)), HOOP_SPEED)
+        if phase == "through":
+            return _seconds_for(2 * self.reach, HOOP_THROUGH_SPEED)
+        if phase == "retreat":
+            return _seconds_for(float(np.linalg.norm(self._point(self.side * self.reach) - self._from)), HOOP_SPEED)
+        if phase == "beyond":
+            return FLIP_SETTLE + FLIP_RECOVER if self.flip == "after" else 0.5
+        if phase == "round":
+            return _seconds_for(math.pi * self.reach, HOOP_SPEED)
+        return math.inf  # Waiting: until the hoop is about to face it.
+
+    def _along(self, t: float) -> float:
+        """Where on the line a pass is, t into it: from this side to the other."""
+        span = self._seconds("through")
+        return self.side * self.reach * (1.0 - 2.0 * minimum_jerk(t / span))
+
+    def _at(self, phase: str, t: float) -> np.ndarray:
+        span = self._seconds(phase)
+        e = minimum_jerk(t / span) if math.isfinite(span) and span > 0 else 1.0
+        wait_at = self._point(self.side * self.reach)
+        if phase == "approach":
+            return self.origin + (self._point(self.reach) - self.origin) * e
+        if phase == "home":
+            return self._point(self.reach) + (self.origin - self._point(self.reach)) * e
+        if phase == "retreat":
+            return self._from + (wait_at - self._from) * e
+        if phase == "through":
+            return self._point(self._along(t))
+        if phase == "round":  # Only if the hoop would not face it again: round it, from beyond.
+            start = _level_yaw(-self.away)
+            way = 1.0 if self.tracker.rate >= 0 else -1.0
+            return self._round(start + way * math.pi * e)
+        if phase == "done":
+            return self.origin.copy()
+        return wait_at  # Waiting, or beyond.
+
+    # As a Performance.
+
+    def advance(self, dt: float) -> None:
+        rate, facing = self.tracker.rate, self.tracker.facing(self.away)
+        span = self._seconds(self.phase)
+        if self.phase == "through" and self.t_phase < span / 2:
+            self.pace_now = self._retime(rate, facing, span)
+        else:
+            self.pace_now = 1.0
+        step = dt * self.pace * self.pace_now
+        self.t_phase += step
+        self.clock += step
+        if self.phase == "wait":
+            self.waited += dt
+            if self._decide(rate, facing):
+                self._enter("through")
+            elif self.waited > (math.pi / max(abs(rate), HOOP_STILL) + HOOP_WAIT_EXTRA):
+                if self.side > 0:
+                    self.news = f"{self.motion.name}: the hoop never turned to face the drone, so it came home"
+                    self._enter("home")
+                else:
+                    self.news = f"{self.motion.name}: the hoop never turned to face it again, so it came round it"
+                    self._enter("round")
+            return
+        if self.phase == "through" and self.t_phase < span / 2:
+            # Before it reaches the ring's sweep, it turns back if the hoop will not face it.
+            if abs(self._along(self.t_phase)) > self.tracker.radius + 0.1 and abs(rate) >= HOOP_STILL:
+                pred = _half_turn(facing + rate * self._to_crossing(span))
+                if abs(pred) > HOOP_ABORT:
+                    self._from = self._at("through", self.t_phase)
+                    self.news = f"{self.motion.name}: the hoop turned off line, so it backed off to try again"
+                    self._enter("retreat")
+                    return
+        if self.phase == "beyond" and self.flip == "after" and self.flip_state == "none":
+            return  # The flip (or its skipping) comes first: see flip_due.
+        if self.t_phase >= span:
+            if self.phase == "through":
+                self.passes += 1
+                self.side = -self.side
+                self._enter("beyond" if self.passes == 1 else "home")
+            else:
+                following = {"approach": "wait", "retreat": "wait", "beyond": "wait", "round": "home",
+                             "home": "done"}.get(self.phase)
+                if following:
+                    if self.phase == "round":
+                        self.side = 1
+                    self._enter(following)
+
+    def _enter(self, phase: str) -> None:
+        self.phase, self.t_phase = phase, 0.0
+        if phase == "wait":
+            self.waited, self._last_pred = 0.0, None
+
+    def _to_crossing(self, span: float) -> float:
+        """Seconds until the drone itself crosses the hoop: its target's time
+        to the crossing, and how far behind (or ahead of) its target it is."""
+        left = max(0.0, span / 2 - self.t_phase) / max(self.pace, 1e-6)
+        if self.drone is None or not self.phase == "through":
+            return left
+        target = self._along(self.t_phase)
+        speed = abs(self._along(self.t_phase + DIFF_STEP) - self._along(self.t_phase - DIFF_STEP)) / (2 * DIFF_STEP)
+        here = float((np.asarray(self.drone, float) - self.tracker.centre) @ self.away)
+        behind = (here - target) * self.side  # Metres it trails its target (negative: ahead of it).
+        return max(0.0, left + behind / max(speed * self.pace, 0.15))
+
+    def _retime(self, rate: float, facing: float, span: float) -> float:
+        """How fast to run the pass now, so the drone crosses as the hoop faces it."""
+        if abs(rate) < HOOP_STILL:
+            return 1.0
+        square_in = -facing / rate  # Seconds until the hoop is square to the line...
+        if square_in < 0:
+            square_in += math.pi / abs(rate)  # ...its next face, if that one has gone by.
+        to_cross = self._to_crossing(span)
+        if square_in < 1e-3:
+            return HOOP_RETIME[1]
+        return float(min(HOOP_RETIME[1], max(HOOP_RETIME[0], to_cross / square_in)))
+
+    def _decide(self, rate: float, facing: float) -> bool:
+        """Whether to go now: the hoop will face it as it crosses."""
+        if abs(rate) < HOOP_STILL:
+            return abs(facing) < HOOP_ABORT  # A still hoop (Gita stopped): go if it faces it.
+        crossing = self._seconds("through") / 2 / max(self.pace, 1e-6)
+        pred = _half_turn(facing + rate * crossing)
+        last, self._last_pred = self._last_pred, pred
+        crossed = last is not None and last * pred < 0 and abs(pred - last) < math.pi / 2
+        return abs(pred) <= HOOP_GO_WITHIN or (crossed and abs(pred) < HOOP_ABORT)
+
+    def target(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        h, phase = DIFF_STEP, self.phase
+        span = self._seconds(phase)
+        t = self.t_phase
+        if not math.isfinite(span):
+            return self._at(phase, t), np.zeros(3), np.zeros(3)
+        before, here, after = (self._at(phase, min(span, max(0.0, x))) for x in (t - h, t, t + h))
+        k = self.pace * self.pace_now
+        return here, (after - before) / (2 * h) * k, (after - 2 * here + before) / (h * h) * k * k
+
+    def flip_due(self) -> np.ndarray | None:
+        if self.phase == "beyond" and self.flip == "after" and self.flip_state == "none" and self.t_phase >= FLIP_SETTLE:
+            return self.side * self.away  # Onward, away from the hoop (it is beyond it now).
+        return None
+
+    def flip_flown(self) -> None:
+        self.flip_state, self.flips_done, self.waiting_since = "flown", self.flips_done + 1, None
+
+    def flip_skipped(self) -> None:
+        self.flip_state, self.flips_done, self.waiting_since = "skipped", self.flips_done + 1, None
+
+    @property
+    def carries_along(self) -> bool:
+        return False
+
+    @property
+    def done(self) -> bool:
+        return self.phase == "done"
+
+    def debug(self) -> dict:
+        """For flight recordings: where in the pass it is, and the hoop as it sees it."""
+        return {"phase": self.phase, "t": round(self.t_phase, 3), "side": self.side, "passes": self.passes,
+                "paceNow": round(self.pace_now, 3), "rate": round(math.degrees(self.tracker.rate), 2),
+                "facing": round(math.degrees(self.tracker.facing(self.away)), 2),
+                "centre": [round(float(v), 4) for v in self.tracker.centre]}
+
+    def path_points(self, step: float = 0.1) -> list[np.ndarray]:
+        """Out, through, back through, home (the way round, too, should the
+        hoop not face it again)."""
+        points = []
+        for phase, side in (("approach", 1), ("through", 1), ("through", -1), ("round", -1), ("home", 1)):
+            self.side = side
+            span = self._seconds(phase)
+            count = max(1, int(span / step))
+            points += [self._at(phase, span * i / count) for i in range(count + 1)]
+        self.side = 1
+        return points

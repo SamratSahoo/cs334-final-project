@@ -5,6 +5,7 @@ whole engine, by its flight controller."""
 
 import itertools
 import math
+import time
 from pathlib import Path
 
 import numpy as np
@@ -86,25 +87,30 @@ TRIANGLES = ("triangle", "triangle+triangle", "hline+triangle", "triangle+vline"
 
 
 @pytest.mark.parametrize("key", TRIANGLES)
-def test_the_triangles_stand_upright_and_never_come_nearer_the_casters(key):
+def test_the_triangles_face_the_casters_and_are_big_enough_to_see(key):
     """Flown flat, the Slalom looked like sliding about from where the casters
-    stand (2026-11-29). Each triangle now stands in an upright plane, facing
-    the casters (the spellbook's XZ) or, the Rising Triangle, side-on (YZ)."""
+    stand (2026-11-29). Each triangle now stands upright, square to the line
+    from the casters to the drone (the spellbook's XZ plane, as they see it),
+    about a metre across, and never comes nearer them."""
     motion = MOTIONS[key]
     points = np.array([motion.at(t) for t in np.arange(0, motion.seconds, 0.02)])
     right, up, forward = np.ptp(points, axis=0)
-    assert up > 0.45, key  # Tall enough to see.
-    if key == "triangle+vline":
-        assert right < 1e-9 and forward > 0.5  # Side-on.
-    else:
-        assert forward < 1e-9 and right > 0.5  # Facing the casters.
-    assert points[:, 2].min() > -1e-9  # Never toward the casters.
+    assert forward < 1e-9, key  # Facing the casters: nothing toward or away from them.
+    assert right >= 0.8 and up >= 0.75, (key, right, up)  # Big enough to read.
 
 
 def test_the_triangle_spin_draws_a_star():
     """Its second lap is the first turned a sixth of a turn: point down."""
-    points = np.array([MOTIONS["triangle+triangle"].at(t) for t in np.arange(0, 20.4, 0.02)])
-    assert points[:, 1].max() > 0.45 and points[:, 1].min() < -0.45
+    motion = MOTIONS["triangle+triangle"]
+    points = np.array([motion.at(t) for t in np.arange(0, motion.seconds, 0.02)])
+    assert points[:, 1].max() > 0.5 and points[:, 1].min() < -0.5
+
+
+def test_the_rising_triangle_draws_it_again_higher():
+    motion = MOTIONS["triangle+vline"]
+    first = max(motion.at(t)[1] for t in np.arange(0, 10.0, 0.02))  # Into it, and round once (10 s)...
+    second = max(motion.at(t)[1] for t in np.arange(11.4, 19.8, 0.02))  # ...then round again, higher.
+    assert second > first + 0.25
 
 
 def test_a_low_power_limit_slows_a_motion_rather_than_clipping_it():
@@ -404,8 +410,17 @@ def test_the_spells_never_fly_a_simulated_drone():
     assert "no real drone is connected" in engine.drones.snapshot()["spells"]["note"]
 
 
+def real_robots_stubbed(engine, monkeypatch):
+    """What connecting the real Gita and Reachy asked for, without touching either."""
+    asked = {"gita": [], "reachy": 0}
+    monkeypatch.setattr(engine.gita, "connect", lambda kind: asked["gita"].append(kind))
+    monkeypatch.setattr(engine.reachy, "use_real", lambda: asked.__setitem__("reachy", asked["reachy"] + 1))
+    return asked
+
+
 def test_the_page_connects_the_real_drones_and_only_when_it_needs_to(monkeypatch):
     engine = Engine(Settings(drone_count=1), SoundBank(SOUNDS), persist=False)
+    real_robots_stubbed(engine, monkeypatch)
     asked = []
     monkeypatch.setattr(engine.drones, "connect", lambda kind: asked.append(kind))
     engine.spell_drone({"action": "connect"})
@@ -417,6 +432,7 @@ def test_the_page_connects_the_real_drones_and_only_when_it_needs_to(monkeypatch
 
 def test_with_no_controller_plugged_in_it_stays_off_the_simulator_for_spells_and_says_why(monkeypatch):
     engine = Engine(Settings(drone_count=1), SoundBank(SOUNDS), persist=False)
+    real_robots_stubbed(engine, monkeypatch)
     monkeypatch.setattr(drones_module, "load_library", lambda: None)
     monkeypatch.setattr(drones_module, "find_controllers", lambda: [])
     engine.spell_drone({"action": "connect"})
@@ -802,7 +818,9 @@ def test_a_hoop_the_mocap_cannot_see_gets_the_straight_pass_and_the_page_says_so
     game.run(12.0)
     game.say(action="hoop", level=2, body=70)
     game.run(0.2)
-    assert game.fleet._spell_now is not None and game.fleet._spell_now.motion is MOTIONS["hoop"]
+    motion = game.fleet._spell_now.motion if game.fleet._spell_now is not None else None
+    assert motion is not None and motion.key == "hoop" and not motion.flips  # The straight pass...
+    assert np.allclose(motion.at(3.2), MOTIONS["hoop"].at(3.2))  # ...out 1.2 m and back.
     assert "hoop 70 is not in the mocap's view" in game.fleet.snapshot()["spells"]["note"]
 
 
@@ -1039,3 +1057,277 @@ def test_a_spell_is_dropped_when_the_drone_is_unseen_too_long_and_the_next_one_f
     game.lost = False
     game.run(2.0)
     assert game.fleet._spell_now is not None and game.fleet._spell_now.motion.name == "Grand Bob"  # ...then flies.
+
+
+# A flip at the hoop (2026-11-29): after it, onward and then home; or through
+# it. Only from 50% battery, and through it only when the drone faces the way.
+
+
+def test_a_flip_after_the_hoop_is_onward_beyond_it_and_a_flip_through_it_is_centred_on_it():
+    origin = np.array((0.0, 1.2, 3.2))
+    right, forward = np.array((-1.0, 0.0, 0.0)), np.array((0.0, 0.0, 1.0))
+    centre, normal = np.array((0.0, 1.23, 4.4)), np.array((0.0, 0.0, -1.0))
+
+    after = through_hoop("Through hoop 1", origin, right, forward, centre, normal, flip="after")
+    perf = Performance(after, origin, right, forward)
+    (when, carry), = after.flips
+    assert after.skips == [None]  # Back to the path where it flipped.
+    spot = perf.origin + perf.to_room(after.at(when))
+    assert spot[2] > centre[2] + 0.5 and spot[1] >= 1.25  # Beyond the hoop, high enough to flip...
+    assert np.allclose(perf.to_room(carry), (0.0, 0.0, 1.0))  # ...onward, away from it.
+    assert np.allclose(perf.origin + perf.to_room(after.at(after.seconds)), origin)  # Then home.
+
+    through = through_hoop("Through hoop 1", origin, right, forward, centre, normal, flip="through")
+    perf = Performance(through, origin, right, forward)
+    (when, carry), = through.flips
+    before = perf.origin + perf.to_room(through.at(when))
+    lands = perf.origin + perf.to_room(through.at(through.skips[0]))
+    assert before[2] < centre[2] < lands[2]  # From the drone's side to beyond...
+    assert np.allclose((before + lands) / 2, centre, atol=0.01)  # ...centred on the hoop.
+    assert np.allclose(perf.origin + perf.to_room(through.at(through.seconds)), origin)
+
+
+def hoop_flight(flip, battery=80, normal=(0.0, 0.0, 1.0)):
+    centre = (0.0, 1.3, 4.5)
+    game = HoopGame(hoop=(centre, normal))
+    game.run(0.5)
+    game.say(action="leviosa")
+    game.run(12.0)
+    game.fleet.units[0].link.battery = battery
+    perf, track, _ = game.fly(seconds=60.0, action="hoop", level=1, body=70, flip=flip)
+    assert perf is not None, game.fleet.message
+    return game, perf, track, np.array(centre)
+
+
+def flip_starts(track):
+    return [np.array(b[1:4]) for a, b in zip(track, track[1:]) if b[4] == "flip" and a[4] != "flip"]
+
+
+def test_with_the_battery_for_it_the_drone_flips_beyond_the_hoop_then_comes_home():
+    game, perf, track, centre = hoop_flight("after")
+    starts = flip_starts(track)
+    assert len(starts) == 1 and starts[0][2] > centre[2] + 0.4  # Once, beyond the hoop.
+    home = perf.origin
+    assert np.linalg.norm(np.array(track[-1][1:4]) - home) < 0.1  # Back where it began.
+    assert game.fleet._spell_now is None
+
+
+def test_under_half_battery_there_is_no_flip_at_the_hoop_and_the_page_says_why():
+    game, perf, track, _ = hoop_flight("after", battery=45)
+    assert flips_in(track) == 0
+    assert "battery is 45%: no flip" in (game.fleet._spell_note[1] if game.fleet._spell_note else "")
+
+
+def test_facing_the_way_through_it_flips_through_the_hoop():
+    game, perf, track, centre = hoop_flight("through")
+    starts = flip_starts(track)
+    assert len(starts) == 1 and starts[0][2] < centre[2] < starts[0][2] + 0.4  # Just before the hoop.
+    assert np.linalg.norm(np.array(track[-1][1:4]) - perf.origin) < 0.1  # And home.
+
+
+def test_facing_askew_of_the_hoop_it_flies_through_instead_of_flipping():
+    game, perf, track, centre = hoop_flight("through", normal=(1.0, 0.0, 1.0))  # 45 degrees off.
+    assert flips_in(track) == 0
+    assert "off the way through" in (game.fleet._spell_note[1] if game.fleet._spell_note else "")
+    # It still went through, and back.
+    n = np.array((1.0, 0.0, 1.0)) / math.sqrt(2)
+    sides = [float((np.array(p[1:4]) - centre) @ n) for p in track]
+    assert sum(1 for a, b in zip(sides, sides[1:]) if a * b < 0) == 2
+
+
+# The hoop rides on Gita, which turns in place while the Spells page is open
+# (2026-11-29). Motive mostly sees three of its four markers.
+
+from orchestra.mocap.bodies import Ring, circle
+from orchestra.robots.spellflight import TurningHoop
+
+
+def test_any_three_of_a_rings_markers_place_it_once_it_has_been_seen_whole():
+    markers = ring((0.3, 1.2, -0.57), (0.9, 0.4, 0.0), radius=0.32, count=4)
+    true_centre, true_normal, radius = circle(markers)
+    assert np.allclose(true_centre, (0.3, 1.2, -0.57), atol=1e-6) and radius == pytest.approx(0.32)
+    shape_ring = Ring()
+    shape_ring.place([1, 2, 3, 4], markers)  # Seen whole: learnt.
+    turn = np.array(((0.0, 0.0, 1.0), (0.0, 1.0, 0.0), (-1.0, 0.0, 0.0)))  # Gita turned it a quarter turn.
+    moved = [turn @ (m - true_centre) + true_centre + (0.1, 0.0, 0.05) for m in markers]
+    for hidden in range(4):
+        ids = [i + 1 for i in range(4) if i != hidden]
+        centre, normal = shape_ring.place(ids, [m for i, m in enumerate(moved) if i != hidden])
+        assert np.allclose(centre, true_centre + (0.1, 0.0, 0.05), atol=1e-6)
+        assert abs(float(normal @ (turn @ true_normal))) > 0.9999
+    # Their middle, as it was taken before, is well off the centre.
+    assert np.linalg.norm(np.mean(markers[1:], axis=0) - true_centre) > 0.05
+
+
+def test_the_spells_page_connects_all_the_real_robots_and_no_simulator(monkeypatch):
+    """2026-11-29: after a restart the dashboard's Gita was the simulator, which
+    turned while the real Gita stood still. The page now has the real drone,
+    Gita and Reachy connected whenever it is open."""
+    engine = Engine(Settings(drone_count=1), SoundBank(SOUNDS), persist=False)
+    asked = real_robots_stubbed(engine, monkeypatch)
+    drones = []
+    monkeypatch.setattr(engine.drones, "connect", lambda kind: drones.append(kind))
+    engine.tick(100.0)
+    engine.spells_connect()
+    assert drones == ["usb"] and asked["gita"] == ["dds"] and asked["reachy"] == 1
+    engine.tick(102.0)
+    engine.spells_connect()  # The real Gita cannot be reached: not tried again every few seconds...
+    assert asked["gita"] == ["dds"]
+    engine.tick(111.0)
+    engine.spells_connect()  # ...but again after a while.
+    assert asked["gita"] == ["dds", "dds"]
+
+
+def test_reachy_swaps_a_simulated_daemon_it_started_for_the_real_one(monkeypatch):
+    from orchestra.robots.reachy import Reachy
+
+    reachy = Reachy()
+    calls = []
+    monkeypatch.setattr(reachy, "stop_daemon", lambda: calls.append("stop"))
+    monkeypatch.setattr(reachy, "start_daemon", lambda simulate: calls.append(("start", simulate)))
+    monkeypatch.setattr(type(reachy.daemon), "running", property(lambda self: True))
+    reachy.status = {"state": "running", "mockup_sim_enabled": True}
+    reachy.use_real()
+    end = time.monotonic() + 2
+    while len(calls) < 2 and time.monotonic() < end:
+        time.sleep(0.01)
+    assert calls == ["stop", ("start", False)]
+
+
+def test_gita_turns_in_place_while_the_page_asks_and_stops_when_it_stops_asking():
+    game = Game()
+    game.run(0.2)
+    game.engine.spell_gita({"action": "turn", "rate": 15})
+    game.run(1.0)
+    assert game.engine.gita.gate.output[1] == pytest.approx(math.radians(15), abs=1e-3)
+    assert game.engine.gita.snapshot()["turning"]
+    game.run(3.5)  # Not asked again (the page closed).
+    assert game.engine.gita.gate.output[1] == pytest.approx(0.0, abs=1e-6)
+    game.engine.gita.emergency_stop()
+    game.engine.spell_gita({"action": "turn", "rate": 15})
+    game.run(0.5)
+    assert game.engine.gita.gate.output[1] == pytest.approx(0.0, abs=1e-6)  # Not through a stop.
+
+
+class TurningHoopGame(HoopGame):
+    """The hoop on Gita, turning in place at `rate` (rad/s) about its centre."""
+
+    def __init__(self, rate=math.radians(15), centre=(0.0, 1.25, 4.6), **kw):
+        super().__init__(hoop=(centre, (0.0, 0.0, 1.0)), **kw)
+        self.rate, self.centre = rate, np.array(centre)
+
+    def normal_at(self, t):
+        a = self.rate * t
+        return np.array((math.sin(a), 0.0, math.cos(a)))
+
+    def frame(self):
+        self.hoop = (tuple(self.centre), tuple(self.normal_at(self.t)))
+        frame = super().frame()
+        frame.markers = [m for m in frame.markers if (m.id & 0xFFFF) != 5 or (m.id >> 16) != 70]  # Four markers.
+        return frame
+
+
+def turning_hoop_flight(flip="off", rate=math.radians(15)):
+    game = TurningHoopGame(rate=rate)
+    game.run(0.5)
+    game.say(action="leviosa")
+    game.run(12.0)
+    game.fleet.units[0].link.battery = 90
+    perf, track, _ = game.fly(seconds=90.0, action="hoop", level=1, body=70, flip=flip)
+    assert isinstance(perf, TurningHoop), game.fleet.message
+    return game, perf, track
+
+
+def crossings(game, track):
+    """Where it crossed the turning hoop's plane: (time, off centre m, how far the hoop was turned from square)."""
+    out = []
+    for (ta, *a, _), (tb, *b, _) in zip(track, track[1:]):
+        n = game.normal_at(tb)
+        da, db = (np.array(a) - game.centre) @ n, (np.array(b) - game.centre) @ n
+        if da * db < 0:
+            p = np.array(a) + da / (da - db) * (np.array(b) - np.array(a))
+            off = p - game.centre
+            way = np.array(b) - np.array(a)
+            way[1] = 0.0
+            square = math.degrees(math.acos(min(1.0, abs(float(n @ way)) / max(1e-9, float(np.linalg.norm(way))))))
+            out.append((tb, float(np.linalg.norm(off - (off @ n) * n)), square))
+    return out
+
+
+def test_through_a_hoop_turning_on_gita_and_back_through_it_each_time_as_it_faces_the_drone():
+    """2026-11-29: the user wants it back through the hoop, not round it. It
+    waits beyond, outside the sweep, for the hoop's other face (half a turn)."""
+    game, perf, track = turning_hoop_flight()
+    passes = [c for c in crossings(game, track) if np.hypot(*(np.array(
+        next(p[1:4] for p in track if p[0] == c[0])) - game.centre)[[0, 2]]) < 0.3]
+    assert len(passes) == 2, crossings(game, track)  # Through it, and back through it.
+    for _, off, square in passes:
+        assert off < 0.08 and square < 15, passes  # Near the middle, the hoop facing it.
+    # Never inside the ring's sweep but for the passes themselves.
+    near = [p for p in track if np.hypot(*(np.array(p[1:4]) - game.centre)[[0, 2]]) < 0.32 + 0.1]
+    assert all(min(abs(p[0] - c[0]) for c in passes) < 1.5 for p in near)
+    assert np.linalg.norm(np.array(track[-1][1:4]) - perf.origin) < 0.12  # Home.
+    assert flips_in(track) == 0
+
+
+def test_a_drone_running_ahead_of_its_pass_slows_it_so_that_it_crosses_as_the_hoop_faces_it():
+    """On 2026-11-29 the drone ran ahead of its target and crossed 0.4-0.7 s
+    before the hoop faced it. The pass is now timed by where the drone is."""
+    from orchestra.robots.spellflight import TurnTracker
+
+    tracker = TurnTracker()
+    rate = math.radians(40)
+    for k in range(40):  # Turning at 40 deg/s, as the user's Gita did.
+        t = k * 0.05
+        tracker.add(t, (0.0, 1.25, 0.0), (math.sin(rate * t), 0.0, math.cos(rate * t)), 0.32)
+    origin = np.array((0.0, 1.2, -2.0))
+    pass_ = TurningHoop.make("Through hoop 1", origin, np.array((1.0, 0.0, 0.0)), np.array((0.0, 0.0, 1.0)), tracker)
+    pass_._enter("through")
+    pass_.t_phase = 0.8
+    span = pass_._seconds("through")
+    on_time = pass_._along(0.8)
+    facing = _square_in_to_facing(pass_, tracker, rate, span)
+    pass_.drone = pass_._point(on_time)  # Where its target is: on time.
+    assert pass_._retime(rate, facing, span) == pytest.approx(1.0, abs=0.05)
+    pass_.drone = pass_._point(on_time - 0.15)  # 15 cm ahead of its target: slow the pass.
+    assert pass_._retime(rate, facing, span) < 0.9
+    pass_.drone = pass_._point(on_time + 0.15)  # 15 cm behind: speed it up.
+    assert pass_._retime(rate, facing, span) > 1.1
+
+
+def _square_in_to_facing(pass_, tracker, rate, span):
+    """The facing angle at which the hoop will be square just as the target crosses."""
+    return -rate * (span / 2 - pass_.t_phase)
+
+
+def test_with_flip_after_a_turning_hoop_it_flips_beyond_it():
+    game, perf, track = turning_hoop_flight(flip="through")  # Through a turning hoop: after it instead.
+    starts = flip_starts(track)
+    assert len(starts) == 1
+    assert np.hypot(*(starts[0] - game.centre)[[0, 2]]) > 0.6  # Beyond it, clear of its sweep.
+    assert "the flip comes after it" in (game.fleet._spell_note[1] if game.fleet._spell_note else "") or perf.flip == "after"
+
+
+def test_gita_holds_the_hoop_still_for_both_passes_and_spins_only_after_the_second():
+    """2026-11-29: Gita turning the hoop the whole time made the drone back off
+    seven times (a 57 s pass). The hoop stays still while the drone goes
+    through it and back; Gita spins only after both."""
+    centre = np.array((0.0, 1.3, 4.5))
+    game = HoopGame(hoop=(tuple(centre), (0.0, 0.0, 1.0)))
+    game.run(0.5)
+    game.say(action="leviosa")
+    game.run(12.0)
+    link = game.engine.gita.link
+    heading = link.heading
+    track, gita_moved = [], []
+
+    def each(g):
+        track.append((g.t, g.fleet.units[0].link.z))
+        if abs(link.heading - heading) > 1e-6 and not gita_moved:
+            gita_moved.append(g.t)
+
+    game.say(action="hoop", level=1, body=70, spin=True, flip="off")
+    game.run(40.0, each)
+    through = [tb for (ta, za), (tb, zb) in zip(track, track[1:]) if (za - centre[2]) * (zb - centre[2]) < 0]
+    assert len(through) == 2  # Through the hoop, and back through it...
+    assert gita_moved and gita_moved[0] > through[1]  # ...and only then does Gita spin.

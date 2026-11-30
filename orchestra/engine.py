@@ -10,6 +10,7 @@ downstream runs in a single time-ordered sequence on a single thread.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import tempfile
@@ -25,7 +26,7 @@ from .conductor.gesture import Beat, GestureAnalyzer, WandFeatures
 from .conductor.score import Mapping, Music, conduct
 from .conductor.sequencer import ROOTS, SCALES, Note, Sequencer
 from .conductor.sounds import SoundBank
-from .config import GITA_ROBOTS, LOG_DIR, MOTIVE_ROOMS, Settings, save_settings
+from .config import GITA_ROBOTS, LOG_DIR, MOTIVE_ROOMS, STATE_DIR, Settings, save_settings
 from .mocap.bodies import BodyShape, body_markers
 from .mocap.natnet import MocapFrame, NatNetClient, StreamClock
 from .mocap.relay import RelayClient
@@ -62,6 +63,17 @@ MAX_DRAWN_MARKERS = 64
 # What a replay borrows from the recording, so its wand reads as it did then.
 REPLAY_CALIBRATION = ("origin", "forward", "up_axis", "wand_length")
 
+
+
+RINGS_FILE = STATE_DIR / "rings.json"
+GITA_CONNECT_RETRY = 10.0  # Seconds between tries to connect the real Gita for the Spells page.
+
+
+def _load_rings() -> dict[str, dict]:
+    try:
+        return json.loads(RINGS_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
 
 class Engine:
     def __init__(self, settings: Settings, bank: SoundBank, persist: bool = True) -> None:
@@ -122,6 +134,11 @@ class Engine:
         # What shape each one's markers make (the wands are straight). Kept
         # while the stream lasts: a rigid body does not change shape.
         self.body_shapes: dict[int, BodyShape] = {}
+        # Hoops' rings, learnt whenever all their markers are seen, kept between
+        # sessions so the first frames (often three markers) place them exactly too.
+        self._rings: dict[str, dict] = _load_rings() if persist else {}
+        self._rings_saved_at = 0.0
+        self._gita_connect_at = -math.inf  # When the Spells page last had the real Gita connected.
         self._frame_times: deque[float] = deque(maxlen=240)
         self._last_frame = -1e9
         self._last_tick: float | None = None
@@ -365,7 +382,12 @@ class Engine:
             if body.id in owned:
                 if shape is None:
                     shape = self.body_shapes[body.id] = BodyShape()
-                shape.add(owned[body.id])
+                    if str(body.id) in self._rings:
+                        shape.ring.load(self._rings[str(body.id)])
+                learnt = shape.ring.learnt
+                shape.add([p for _, p in owned[body.id]], ids=[i for i, _ in owned[body.id]])
+                if shape.ring.learnt != learnt and shape.line is False:
+                    self._keep_ring(body.id, shape, t)
             self.bodies[body.id] = {
                 "id": body.id,
                 "t": t,
@@ -381,8 +403,22 @@ class Engine:
                 # hoop's: where its centre is, and which way is through it).
                 "centre": _y_up_vector(shape.centre, y_up) if shape and shape.centre is not None else None,
                 "normal": _y_up_vector(shape.normal, y_up) if shape and shape.normal is not None else None,
+                "radius": round(shape.ring.radius, 4) if shape and shape.ring.radius else None,  # A hoop's ring.
             }
         return t
+
+    def _keep_ring(self, body_id: int, shape: BodyShape, t: float) -> None:
+        """Save a hoop's ring once in a while (it is learnt again every frame
+        that shows all its markers)."""
+        first = str(body_id) not in self._rings
+        self._rings[str(body_id)] = shape.ring.to_json()
+        if self.persist and (first or t - self._rings_saved_at > 30.0):
+            self._rings_saved_at = t
+            try:
+                RINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+                RINGS_FILE.write_text(json.dumps(self._rings))
+            except OSError:
+                log.warning("Could not save the hoops' rings to %s", RINGS_FILE, exc_info=True)
 
     def _fire_flourish(self, t: float) -> None:
         """A flourish gesture: spin Gita, send Reachy into a dance, twirl the drones.
@@ -830,10 +866,7 @@ class Engine:
         action = message.get("action")
         fleet = self.drones
         if action == "connect":
-            # The Spells page flies the real drones: switch to them if the
-            # simulator is in use. (Not in a replay, which is simulation only.)
-            if fleet.kind != "usb" and not self.replaying:
-                fleet.connect("usb")
+            self.spells_connect()  # The real robots, all of them.
         elif action == "leviosa":
             fleet.spells_leviosa()
         elif action == "cast":
@@ -845,12 +878,41 @@ class Engine:
         elif action == "hoop":
             level = max(1, min(3, int(message.get("level", 1))))
             body = message.get("body")  # The hoop's rigid body, where one is set on the page.
-            fleet.spells_cast("hoop", f"Through hoop {level}", hoop=None if body is None else int(body))
+            fleet.spells_cast("hoop", f"Through hoop {level}", hoop=None if body is None else int(body),
+                              flip=str(message.get("flip", "off")))  # Off, after the hoop, or through it.
             self.gita_spins_after_hoop = bool(message.get("spin", True))
         elif action == "land":
             fleet.spells_land(after=bool(message.get("after")))
         else:
             raise ValueError(f"unknown spells action {action!r}")
+
+    def spell_gita(self, message: dict) -> None:
+        """The Spells page turns Gita in place while it is open (the hoop rides
+        on Gita, so the drone has a turning hoop to fly through): "turn" at
+        `rate` degrees a second, asked again every second, or "stop". Turning
+        connects the real Gita if the simulator is in use (as the page does for
+        the drone): a dashboard restart leaves Gita on the simulator, which
+        turned while the real one stood still (2026-11-29)."""
+        now = self._last_tick if self._last_tick is not None else time.monotonic()  # The robots' clock.
+        if message.get("action") == "turn" and not self.replaying:
+            self.gita.turn_in_place(math.radians(float(message.get("rate", 15.0))), now)
+        else:
+            self.gita.stop_turning(now)
+
+    def spells_connect(self) -> None:
+        """The Spells page uses the real robots only, never a simulator: the
+        drone, Gita and Reachy, connected whenever the page is open (it asks
+        every few seconds, so a robot that comes later is found too). A replay
+        runs the robots in simulation, so not then."""
+        if self.replaying:
+            return
+        now = self._last_tick if self._last_tick is not None else time.monotonic()
+        if self.drones.kind != "usb":
+            self.drones.connect("usb")
+        if self.gita.link.kind == "sim" and now - self._gita_connect_at > GITA_CONNECT_RETRY:
+            self._gita_connect_at = now  # (Not every few seconds, if the real one cannot be reached.)
+            self.gita.connect("dds")
+        self.reachy.use_real()
 
     def spell_tutorial(self, message: dict) -> None:
         """Reachy's short tutorial for the Spells page: made ready when the page

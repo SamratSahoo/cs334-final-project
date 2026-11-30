@@ -40,7 +40,8 @@ from ..config import Settings
 from .control import FlightController
 from .formation import (CRIT_SECONDS, D_CRIT, D_SAFE, GITA_CLEARANCE, GITA_RADIUS, Fix, Formation, Pilot, forward_of,
                         right_of)
-from .spellflight import MOTIONS, RISE_SPEED, SPELL_HEIGHT, Performance, pace_for, stage, through_hoop
+from .spellflight import (HOOP_FLIPS, HOOP_STILL, MOTIONS, RISE_SPEED, SPELL_HEIGHT, Performance, TurningHoop,
+                          TurnTracker, pace_for, stage, straight_pass, through_hoop)
 
 log = logging.getLogger(__name__)
 
@@ -114,6 +115,13 @@ SPELL_FLIP_WAIT = 1.5  # ...and one not yet steady may wait this long before it 
 # refused, and only sagged it 25 cm while it was left to its flip). It hops
 # instead. Between this and 50% it still tries.
 SPELL_FLIP_BATTERY = 40
+# A flip at the hoop (after it, or through it) is only tried from this much
+# battery (percent, as last reported); under it the drone flies on without.
+HOOP_FLIP_BATTERY = 50
+# A flip through a hoop goes only as the drone faces: front, back, left or
+# right. It is flown only when one of those is this close to the way through
+# (degrees); else the drone flies through instead.
+HOOP_FLIP_AIM = 20.0
 # Metres a spell's path keeps from each caster's wand; or, from a caster who
 # stands closer than that to where the drone hovers, no nearer than they are.
 # (0.9 refused everything on 2026-11-28: the caster stood 0.89 m off.)
@@ -952,7 +960,10 @@ class DroneFleet:
         # wands are (the engine sets these each tick, from the mocap).
         self.spell_index: int | None = None
         self._spell_now: Performance | None = None
-        self._spell_next: tuple[str, str, int | None] | None = None  # (motion, name to show, hoop's rigid body)
+        # (motion, name to show, hoop's rigid body, flip at the hoop: off, after or through)
+        self._spell_next: tuple[str, str, int | None, str] | None = None
+        self._casters_seen: list[np.ndarray] = []  # Where the casters' wands were last seen.
+        self._turns: dict[int, TurnTracker] = {}  # Each hoop-like rigid body: where it is, how fast it turns.
         self._spell_base: dict[int, float] = {}
         self._spell_land_after = False
         self._spell_note: tuple[float, str] = (-math.inf, "")
@@ -1817,16 +1828,17 @@ class DroneFleet:
         self.message = f"Leviosa: {COLORS[index]['name']} takes off"
         return self.message
 
-    def spells_cast(self, key: str, name: str | None = None, hoop: int | None = None) -> str:
+    def spells_cast(self, key: str, name: str | None = None, hoop: int | None = None, flip: str = "off") -> str:
         """A spell for the drone to fly next (the latest cast replaces one waiting).
-        A hoop pass goes through the rigid body `hoop`, where one is given."""
+        A hoop pass goes through the rigid body `hoop`, where one is given, and
+        flips after it or through it (`flip`), battery and room allowing."""
         if key not in MOTIONS:
             raise ValueError(f"unknown spell motion {key!r}")
         if self.mode != "spells" or self.stopped or self.spell_index is None or not self._airborne(self.spell_index):
             return "No drone is up for spells: cast Leviosa first"
         name = name or MOTIONS[key].name
         replaced = self._spell_next
-        self._spell_next = (key, name, hoop)
+        self._spell_next = (key, name, hoop, flip if flip in HOOP_FLIPS else "off")
         self._spell_land_after = False
         if self._spell_now is not None:
             return f"Next: {name}" + (f" (instead of {replaced[1]})" if replaced else "")
@@ -1850,6 +1862,13 @@ class DroneFleet:
         """Spells mode: the spells' drone flies its motions, and any other
         flying drone holds its spot, each by its flight controller, from the
         mocap (as in Height mode, with the spell's path for the wand)."""
+        if self.casters:
+            self._casters_seen = [np.array(c, float) for c in self.casters]
+        for body_id, body in self.rigid_bodies.items():
+            # Hoops (and anything else that is not a wand): where each is and how fast it turns.
+            if body.get("tracked") and body.get("line") is False and body.get("centre") is not None \
+                    and body.get("normal") is not None:
+                self._turns.setdefault(body_id, TurnTracker()).add(now, body["centre"], body["normal"], body.get("radius"))
         fixes = {u.index: self.fix(u, now) for u in self.units}
         flying = [u for u in self.units if u.link.status().get("state") in FLYING_STATES]
         landing = self._height_hazards(now, flying, fixes)
@@ -1915,9 +1934,9 @@ class DroneFleet:
             return hold.home, None, base, rate
         if self._spell_now is None and abs(SPELL_HEIGHT - base) < 1e-6:
             if self._spell_next is not None:
-                key, name, hoop = self._spell_next
+                key, name, hoop, flip = self._spell_next
                 self._spell_next = None
-                self._spell_now = self._begin_spell(unit, fix, hold, key, name, hoop)
+                self._spell_now = self._begin_spell(unit, fix, hold, key, name, hoop, flip)
             elif self._spell_land_after:
                 self.spells_land()
                 return hold.home, None, base, rate
@@ -1927,8 +1946,15 @@ class DroneFleet:
         due = perf.flip_due()
         if due is not None:
             self._spell_flip(unit, pilot, perf, due, now)
+        if isinstance(perf, TurningHoop):
+            perf.drone = None if fix.pos is None else np.asarray(fix.pos, float)  # It times its crossings by it.
         if perf.waiting_since is None and unit.flip_until <= now:
             perf.advance(dt)
+        news = getattr(perf, "news", None)
+        if news:
+            perf.news = None
+            self.message = news
+            self._note(news)
         pos, vel, acc = perf.target()
         if perf.done:
             self._spell_now = None
@@ -1936,24 +1962,42 @@ class DroneFleet:
         return pos, (vel[[0, 2]], acc[[0, 2]]), float(pos[1]), float(vel[1])
 
     def _begin_spell(self, unit: DroneUnit, fix: Fix, hold: Pilot, key: str, name: str,
-                     hoop: int | None = None) -> Performance | None:
+                     hoop: int | None = None, flip: str = "off") -> Performance | None:
         """Start a motion where the drone hovers, laid out the way the casters
         face, smaller if it would not fit, or not at all; and slower if the
         power limit will not let the drone keep up with it."""
-        right, forward = stage(fix.pos, self.casters, np.asarray(self.settings.forward, float))
+        # Laid out as the casters see it: from where they are, or were last seen
+        # (a wand lowered between spells still means the caster is there).
+        right, forward = stage(fix.pos, self.casters or self._casters_seen, np.asarray(self.settings.forward, float))
         origin = np.array((hold.home[0], SPELL_HEIGHT, hold.home[2]))
         pilot = self._pilots.get(unit.index)
         gain = pilot.model.gain if pilot is not None and pilot.phase == "flying" else 1.0
         motion = MOTIONS[key]
         sizes = (1.0, 0.6)
-        if key == "hoop" and hoop is not None:
-            body = self.rigid_bodies.get(hoop)
+        if key == "hoop":
+            body = self.rigid_bodies.get(hoop) if hoop is not None else None
             if body is None or not body.get("tracked") or body.get("centre") is None or body.get("normal") is None:
-                self._note(f"{name}: hoop {hoop} is not in the mocap's view, so it flew the straight pass instead")
+                if hoop is not None:
+                    self._note(f"{name}: hoop {hoop} is not in the mocap's view, so it flew the straight pass instead")
+                motion = straight_pass(name, flip)
             else:
+                turning = self._turns.get(hoop)
+                if turning is not None and turning.centre is not None and abs(turning.rate) >= HOOP_STILL:
+                    # It rides on Gita, turning: wait beside it, through as it faces the drone, round, home.
+                    perf = TurningHoop.make(name, origin, right, forward, turning, flip)
+                    why = self._spell_blocked(unit, perf)
+                    if why is not None:
+                        self.message = f"{name}: not flown, {why}"
+                        self._note(self.message)
+                        self.notices.append(self.message)
+                        return None
+                    if flip == "through":
+                        self._note(f"{name}: the hoop is turning, so the flip comes after it, not through it")
+                    self.message = f"{COLORS[unit.index]['name']}: {name} (the hoop is turning: it waits for it)"
+                    return perf
                 # Through the hoop itself: only at full size (smaller would miss it).
                 motion = through_hoop(name, origin, right, forward, np.asarray(body["centre"], float),
-                                      np.asarray(body["normal"], float))
+                                      np.asarray(body["normal"], float), flip)
                 sizes = (1.0,)
         reasons = []  # Why each size would not do.
         for scale in sizes:
@@ -2013,10 +2057,15 @@ class DroneFleet:
         the drone to settle, then goes without."""
         if unit.flip_until > now:
             return
+        name = COLORS[unit.index]["name"]
         battery = unit.link.status().get("battery")
+        at_hoop = perf.motion.key == "hoop"
+        if at_hoop and unit.link.kind == "usb" and battery is not None and battery < HOOP_FLIP_BATTERY:
+            perf.flip_skipped()
+            self._note(f"{name}'s battery is {battery}%: no flip at the hoop (it needs {HOOP_FLIP_BATTERY}%)")
+            return
         if unit.link.kind == "usb" and battery is not None and battery < SPELL_FLIP_BATTERY:
-            perf.flips_done += 1
-            perf.waiting_since = None
+            perf.flip_skipped()
             perf.hop_at = perf.clock
             self._note(f"{COLORS[unit.index]['name']}'s battery is {battery}%: CoDrones will not flip that low, so "
                        "it hops instead. Charge or swap the battery to see flips")
@@ -2028,23 +2077,26 @@ class DroneFleet:
             carry = flip_carry(hold.heading, direction)
         why = self._why_not_flip(unit, now, self._conductor, carry=carry, people=self.casters,
                                  cooldown=SPELL_FLIP_COOLDOWN)
+        if why is None and perf.carries_along:
+            # Through a hoop: only straight along the way through, or not at all.
+            off = math.degrees(math.acos(max(-1.0, min(1.0, float(carry @ due))))) if carry is not None else 180.0
+            if off > HOOP_FLIP_AIM:
+                why = f"it faces {off:.0f}° off the way through the hoop, so it flies through instead"
         if why is None:
             if unit.link.kind == "usb" and battery is not None and battery < FLIP_LOW_BATTERY:
-                self._note(f"{COLORS[unit.index]['name']}'s battery is {battery}%: it may refuse to flip")
+                self._note(f"{name}'s battery is {battery}%: it may refuse to flip")
             unit.link.flip(direction)
             unit.flip_until = now + FLIP_SECONDS
             self._flipped[unit.index] = now
             pilot.pause(unit.flip_until)
-            perf.flips_done += 1
-            perf.waiting_since = None
+            perf.flip_flown()
             return
         settling = why.startswith("still moving") or why.startswith("it flipped a moment ago")
         if settling and now - (perf.waiting_since if perf.waiting_since is not None else now) < SPELL_FLIP_WAIT:
             if perf.waiting_since is None:
                 perf.waiting_since = now
             return
-        perf.flips_done += 1
-        perf.waiting_since = None
+        perf.flip_skipped()
         self.message = f"{perf.motion.name}: no flip, {why}"
         self._note(self.message)
 
@@ -2068,6 +2120,8 @@ class DroneFleet:
                 "targetVel": plain(vel), "targetAcc": plain(acc), "flipsDone": perf.flips_done,
                 "flips": len(perf.motion.flips), "waitingSince": perf.waiting_since,
             }
+            if isinstance(perf, TurningHoop):
+                out["motion"]["hoop"] = perf.debug()  # Its phase, and the hoop as it sees it.
         return out
 
     def spells_status(self) -> dict:

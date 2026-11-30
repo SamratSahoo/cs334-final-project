@@ -86,6 +86,7 @@ export interface Tick {
     stale: boolean;
     stopped: boolean;
     maxSpeed: number;
+    turning?: boolean; // Turning in place (the Spells page, the hoop riding on it).
     message: string;
     linkError: string | null;
     link: {
