@@ -20,7 +20,7 @@ from array import array
 from pathlib import Path
 from typing import Callable
 
-from .natnet import Marker, MocapFrame
+from .natnet import Marker, MocapFrame, RigidBody
 
 SPEEDS = (0.25, 0.5, 1.0, 2.0, 4.0)
 MAX_BURST = 240  # Frames handed over in one go after a stall, at most.
@@ -99,6 +99,12 @@ class Recording:
         self.ids = array("i")
         self.xyz = array("f")
         self.labeled = array("b")
+        # Rigid bodies the same way: frame i's are [body_starts[i], body_starts[i+1]),
+        # each an ID, a pose (x y z qx qy qz qw) and whether it was tracked.
+        self.body_starts = array("q", [0])
+        self.body_ids = array("i")
+        self.body_pose = array("f")
+        self.body_tracked = array("b")
         self.settings: dict = {}  # The calibration in force when it was recorded.
         self.loaded = False
 
@@ -126,6 +132,11 @@ class Recording:
                             self.ids.append(int(m[0]))
                             self.xyz.extend((m[1], m[2], m[3]))
                             self.labeled.append(1 if m[4] else 0)
+                        for body in e.get("r", ()):
+                            self.body_ids.append(int(body[0]))
+                            self.body_pose.extend(body[1:8])
+                            self.body_tracked.append(1 if body[8] else 0)
+                        self.body_starts.append(len(self.body_ids))
                         self.numbers.append(int(e["n"]))
                         self.starts.append(len(self.ids))
                         self.times.append(e["t"] - t0)  # Last, so a frame is whole once counted.
@@ -145,8 +156,11 @@ class Recording:
         # recordings keep only when each frame arrived, and Wi-Fi delivers in
         # bursts, which read a normal movement as a leap (6 m/s and more).
         captured = (self.numbers[i] - self.numbers[0]) / self.capture_rate
-        return MocapFrame(number=self.numbers[i], markers=markers, motive_timestamp=captured,
-                          received_at=received_at)
+        pose = self.body_pose
+        bodies = [RigidBody(self.body_ids[j], *pose[7 * j : 7 * j + 7], tracked=bool(self.body_tracked[j]))
+                  for j in range(self.body_starts[i], self.body_starts[i + 1])]
+        return MocapFrame(number=self.numbers[i], markers=markers, rigid_body_count=len(bodies),
+                          rigid_bodies=bodies, motive_timestamp=captured, received_at=received_at)
 
     @property
     def capture_rate(self) -> float:

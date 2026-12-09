@@ -45,6 +45,11 @@ def test_page_is_served(client):
     assert "ok" in client.get("/").text
 
 
+def test_the_page_is_never_used_from_the_browser_cache_unchecked(client):
+    # Else a rebuilt dashboard keeps showing the old page until a hard reload.
+    assert client.get("/").headers["cache-control"] == "no-cache"
+
+
 def test_only_local_pages_may_connect():
     assert origin_allowed(None)
     assert origin_allowed("http://localhost:8765")

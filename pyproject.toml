@@ -12,6 +12,7 @@ dependencies = [
     "cyclonedds==11.0.1",  # Pinned: orchestra/robots/dds.py uses its private topic descriptor.
     "soundfile>=0.12",
     "codrone-edu>=2.11",  # CoDrone EDU drones, through their USB controllers.
+    "kokoro-onnx>=0.6.1",
 ]
 
 [dependency-groups]

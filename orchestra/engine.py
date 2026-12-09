@@ -10,8 +10,11 @@ downstream runs in a single time-ordered sequence on a single thread.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import tempfile
+import threading
 import time
 from collections import deque
 from dataclasses import asdict, replace
@@ -23,14 +26,17 @@ from .conductor.gesture import Beat, GestureAnalyzer, WandFeatures
 from .conductor.score import Mapping, Music, conduct
 from .conductor.sequencer import ROOTS, SCALES, Note, Sequencer
 from .conductor.sounds import SoundBank
-from .config import GITA_ROBOTS, LOG_DIR, MOTIVE_ROOMS, Settings, save_settings
+from .config import GITA_ROBOTS, LOG_DIR, MOTIVE_ROOMS, STATE_DIR, Settings, save_settings
+from .mocap.bodies import BodyShape, body_markers
 from .mocap.natnet import MocapFrame, NatNetClient, StreamClock
 from .mocap.relay import RelayClient
 from .mocap.replay import ReplaySource, resolve
 from .mocap.scene import SceneTracker
 from .mocap.sim import SimulatedConductor
-from .mocap.wand import UpAxisDetector, WandTracker
+from .mocap.wand import UpAxisDetector, WandTracker, to_room
 from .robots.drones import MAX_DRONES, DroneFleet, Sticks
+from .robots.spellflight import motion_for
+from .robots.speech import Speaker
 from .robots.gita import Gita, floor_point
 from .robots.reachy import DATASETS, Reachy
 
@@ -58,6 +64,17 @@ MAX_DRAWN_MARKERS = 64
 REPLAY_CALIBRATION = ("origin", "forward", "up_axis", "wand_length")
 
 
+
+RINGS_FILE = STATE_DIR / "rings.json"
+GITA_CONNECT_RETRY = 10.0  # Seconds between tries to connect the real Gita for the Spells page.
+
+
+def _load_rings() -> dict[str, dict]:
+    try:
+        return json.loads(RINGS_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
 class Engine:
     def __init__(self, settings: Settings, bank: SoundBank, persist: bool = True) -> None:
         self.settings = settings
@@ -77,6 +94,9 @@ class Engine:
 
         self.gita = Gita(settings)
         self.reachy = Reachy()
+        # Reachy's voice (the Spells page's tutorial). Its speech is kept with the
+        # dashboard's state, or, for a test's engine, somewhere of its own.
+        self.speaker = Speaker(self.reachy, **({} if persist else {"folder": Path(tempfile.mkdtemp(prefix="speech-"))}))
         self.reachy.head = tuple(settings.reachy_position)  # type: ignore[assignment]
         self.reachy.audience = tuple(settings.origin)  # type: ignore[assignment]
         self.drones = DroneFleet(settings)
@@ -108,6 +128,17 @@ class Engine:
         self.frame_number = 0
         self.dropped_frames = 0
         self.rigid_bodies = 0
+        # Each rigid body as last seen (by Streaming ID), Y up like the drawn
+        # markers: the Spells page's wands.
+        self.bodies: dict[int, dict] = {}
+        # What shape each one's markers make (the wands are straight). Kept
+        # while the stream lasts: a rigid body does not change shape.
+        self.body_shapes: dict[int, BodyShape] = {}
+        # Hoops' rings, learnt whenever all their markers are seen, kept between
+        # sessions so the first frames (often three markers) place them exactly too.
+        self._rings: dict[str, dict] = _load_rings() if persist else {}
+        self._rings_saved_at = 0.0
+        self._gita_connect_at = -math.inf  # When the Spells page last had the real Gita connected.
         self._frame_times: deque[float] = deque(maxlen=240)
         self._last_frame = -1e9
         self._last_tick: float | None = None
@@ -116,6 +147,7 @@ class Engine:
         self.notices: list[str] = []  # For the dashboard to show, then clear.
         self.settings_changed = False  # Set when the engine changes a setting itself.
         self.recorder = None  # A Recorder, when this session is being recorded.
+        self.gita_spins_after_hoop = True  # The Spells page: Gita spins when the drone is back from a hoop.
 
     # Lifecycle.
 
@@ -213,6 +245,7 @@ class Engine:
             self.frames.clear()
             self.tracker.reset()
             self.analyzer.reset()
+            self.bodies.clear()
             self.wand = self.analyzer.lost(time.monotonic())
 
     def _reset_stream(self) -> None:
@@ -223,6 +256,8 @@ class Engine:
         self.clock = StreamClock()
         self.frame_number = 0
         self.dropped_frames = 0
+        self.bodies.clear()
+        self.body_shapes.clear()
         self._frame_times.clear()
 
     # Mocap source.
@@ -239,6 +274,7 @@ class Engine:
                 self.settings.motive_ip = ip
         if multicast is not None:
             self.settings.multicast = multicast
+        self._use_room_axis()
         if kind == "sim":
             self.source = SimulatedConductor(self.frames.append)
         elif kind == "natnet" and self.settings.motive_ip:
@@ -254,6 +290,22 @@ class Engine:
         if self.source:
             self.source.start()
         self.save()
+
+    def _use_room_axis(self) -> None:
+        """A room whose up axis is known is read that way from the start of
+        its stream, with nothing left to guess from the markers in view."""
+        settings = self.settings
+        host = {"relay": settings.relay_host, "natnet": settings.motive_ip}.get(settings.mocap_source)
+        axis = next((room.get("up") for room in MOTIVE_ROOMS if host and room["ip"] == host), None)
+        if axis is None:
+            return
+        if settings.up_axis != axis:
+            was = settings.up_axis
+            self.set_up_axis(axis, by_hand=False)
+            name = next(room["name"] for room in MOTIVE_ROOMS if room["ip"] == host)
+            self.notices.append(f"{name}'s Motive streams {axis.upper()} up, so switched from {was.upper()} up")
+            self.settings_changed = True
+        self.up_detector.decided = axis
 
     # The loop.
 
@@ -283,10 +335,20 @@ class Engine:
                 f"so switched from {was.upper()} up"
             )
 
+        # Every marker, in the room's frame, with the rigid body it belongs to:
+        # a drone whose rigid body Motive loses is followed by them.
+        axis = self.settings.up_axis
+        self.drones.markers = (t, [((m.id >> 16) & 0xFFFF, to_room(m, axis)) for m in frame.markers])
+
         # The scene follows the robots, and hands the wand tracker only markers
         # that belong to nothing else, so clutter cannot pass for the wand.
-        self.scene.update(t, frame.markers)
-        pose = self.tracker.update(t, self.scene.wand_markers(frame.markers))
+        # Neither sees the Spells page's wands (rigid bodies whose markers lie
+        # in a line): held at a caster's chest, one was once taken for Gita for
+        # a whole session, and the drone kept out of the caster's way as Gita's.
+        wands = {bid for bid, shape in self.body_shapes.items() if shape.line}
+        markers = [m for m in frame.markers if (m.id >> 16) & 0xFFFF not in wands] if wands else frame.markers
+        self.scene.update(t, markers)
+        pose = self.tracker.update(t, self.scene.wand_markers(markers))
         self.wand = self.analyzer.update(pose) if pose else self.analyzer.lost(t)
         if self.wand.beat:
             self._pending_beats.append(self.wand.beat)
@@ -312,7 +374,51 @@ class Engine:
             [m.x, m.y, m.z] if self.settings.up_axis == "y" else [m.x, m.z, -m.y]
             for m in frame.markers[:MAX_DRAWN_MARKERS]
         ]
+        y_up = self.settings.up_axis == "y"
+        tracked_ids = {b.id for b in frame.rigid_bodies if b.tracked}
+        owned = body_markers(frame.markers, tracked_ids) if tracked_ids else {}
+        for body in frame.rigid_bodies:
+            shape = self.body_shapes.get(body.id)
+            if body.id in owned:
+                if shape is None:
+                    shape = self.body_shapes[body.id] = BodyShape()
+                    if str(body.id) in self._rings:
+                        shape.ring.load(self._rings[str(body.id)])
+                learnt = shape.ring.learnt
+                shape.add([p for _, p in owned[body.id]], ids=[i for i, _ in owned[body.id]])
+                if shape.ring.learnt != learnt and shape.line is False:
+                    self._keep_ring(body.id, shape, t)
+            self.bodies[body.id] = {
+                "id": body.id,
+                "t": t,
+                "p": [body.x, body.y, body.z] if y_up else [body.x, body.z, -body.y],
+                "q": _y_up_quaternion(body, y_up),
+                "tracked": body.tracked,
+                # Its markers' shape: whether they lie in a line (None: not known),
+                # how many, and how long the line through them is (metres).
+                "line": shape.line if shape else None,
+                "markers": shape.markers if shape else 0,
+                "length": round(shape.length, 4) if shape else None,
+                # Its markers' middle and the normal to their plane, Y up (a
+                # hoop's: where its centre is, and which way is through it).
+                "centre": _y_up_vector(shape.centre, y_up) if shape and shape.centre is not None else None,
+                "normal": _y_up_vector(shape.normal, y_up) if shape and shape.normal is not None else None,
+                "radius": round(shape.ring.radius, 4) if shape and shape.ring.radius else None,  # A hoop's ring.
+            }
         return t
+
+    def _keep_ring(self, body_id: int, shape: BodyShape, t: float) -> None:
+        """Save a hoop's ring once in a while (it is learnt again every frame
+        that shows all its markers)."""
+        first = str(body_id) not in self._rings
+        self._rings[str(body_id)] = shape.ring.to_json()
+        if self.persist and (first or t - self._rings_saved_at > 30.0):
+            self._rings_saved_at = t
+            try:
+                RINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+                RINGS_FILE.write_text(json.dumps(self._rings))
+            except OSError:
+                log.warning("Could not save the hoops' rings to %s", RINGS_FILE, exc_info=True)
 
     def _fire_flourish(self, t: float) -> None:
         """A flourish gesture: spin Gita, send Reachy into a dance, twirl the drones.
@@ -348,12 +454,17 @@ class Engine:
             self.tracker.reset()
             self.wand = self.analyzer.lost(now)
             self.latest_markers = []
+            self.bodies.clear()
             self.music = conduct(self.wand, self.music, self.mapping, dt)
 
         # A stop is a stop for the music too. The wand keeps being tracked, so
         # the orchestra can come back in cleanly after the stop is cleared.
-        if self.estopped:
-            self.sequencer.reset()
+        # Reachy's tutorial (the Spells page) is heard on its own too: the music
+        # holds from Start until it has been said (or skipped), then comes back
+        # in from the top, fading in.
+        hushed = self.speaker.busy
+        if self.estopped or hushed:
+            self.sequencer.reset(fade_in=hushed)
             notes: list[Note] = []
         else:
             # The music turns fancy for as long as the circles last.
@@ -368,7 +479,13 @@ class Engine:
         )
         self._seed_gita()
         self._recapture_if_short(now)
+        # The Spells page's wands (rigid bodies whose markers lie in a line):
+        # the drone's spells keep clear of the people holding them.
+        self.drones.casters = [np.array(b["p"]) for b in self.bodies.values()
+                               if b.get("line") and b["tracked"] and now - b["t"] < 0.5]
+        self.drones.rigid_bodies = self.bodies  # A drone that is a rigid body is followed by it.
         self.drones.update(dt, now, self.wand, self.music)
+        self._after_spells()
         self.notices.extend(self.drones.notices)
         self.drones.notices.clear()
         if self.gita.link.kind != "sim":
@@ -391,6 +508,8 @@ class Engine:
             "dropped": self.dropped_frames,
             "jitterMs": self.clock.jitter * 1000.0,
             "rigidBodies": self.rigid_bodies,
+            # Seen in the last 2 s; "t" is the frame's capture time on the "t" clock.
+            "bodies": [b for b in self.bodies.values() if now - b["t"] < 2.0],
             "wandLength": self.tracker.expected_spacing(),
             "serverIp": settings.motive_ip,
             "multicast": settings.multicast,
@@ -427,6 +546,7 @@ class Engine:
             "flourish": self.last_flourish is not None and now - self.last_flourish < 2.5,
             "circling": self.wand.circling,
             "followGita": self.follow_gita,
+            "speech": self.speaker.status(),
             "mocap": self._mocap_snapshot(now),
             "wand": {
                 "tracked": wand.tracked,
@@ -743,6 +863,89 @@ class Engine:
         self.gita.connect("dds" if real else "sim")
         self.drones.connect("usb" if real else "sim")
 
+    def spell_drone(self, message: dict) -> None:
+        """The Spells page's game, on the drone: the page connects the real
+        drones, Leviosa takes one off, each spell (or pair) flies its motion, a
+        goal spell flies through the hoop, and the end of the game lands it."""
+        action = message.get("action")
+        fleet = self.drones
+        if action == "connect":
+            self.spells_connect()  # The real robots, all of them.
+        elif action == "leviosa":
+            fleet.spells_leviosa()
+        elif action == "cast":
+            shapes = [str(shape) for shape in message.get("shapes", [])][:2]
+            players = 1 if int(message.get("players", 2)) == 1 else 2
+            key = motion_for(shapes, players)
+            if key is not None:
+                fleet.spells_cast(key)
+        elif action == "hoop":
+            level = max(1, min(3, int(message.get("level", 1))))
+            body = message.get("body")  # The hoop's rigid body, where one is set on the page.
+            fleet.spells_cast("hoop", f"Through hoop {level}", hoop=None if body is None else int(body),
+                              flip=str(message.get("flip", "off")))  # Off, after the hoop, or through it.
+            self.gita_spins_after_hoop = bool(message.get("spin", True))
+        elif action == "land":
+            fleet.spells_land(after=bool(message.get("after")))
+        else:
+            raise ValueError(f"unknown spells action {action!r}")
+
+    def spell_gita(self, message: dict) -> None:
+        """The Spells page turns Gita in place while it is open (the hoop rides
+        on Gita, so the drone has a turning hoop to fly through): "turn" at
+        `rate` degrees a second, asked again every second, or "stop". Turning
+        connects the real Gita if the simulator is in use (as the page does for
+        the drone): a dashboard restart leaves Gita on the simulator, which
+        turned while the real one stood still (2026-11-29)."""
+        now = self._last_tick if self._last_tick is not None else time.monotonic()  # The robots' clock.
+        if message.get("action") == "turn" and not self.replaying:
+            self.gita.turn_in_place(math.radians(float(message.get("rate", 15.0))), now)
+        else:
+            self.gita.stop_turning(now)
+
+    def spells_connect(self) -> None:
+        """The Spells page uses the real robots only, never a simulator: the
+        drone, Gita and Reachy, connected whenever the page is open (it asks
+        every few seconds, so a robot that comes later is found too). A replay
+        runs the robots in simulation, so not then."""
+        if self.replaying:
+            return
+        now = self._last_tick if self._last_tick is not None else time.monotonic()
+        if self.drones.kind != "usb":
+            self.drones.connect("usb")
+        if self.gita.link.kind == "sim" and now - self._gita_connect_at > GITA_CONNECT_RETRY:
+            self._gita_connect_at = now  # (Not every few seconds, if the real one cannot be reached.)
+            self.gita.connect("dds")
+        self.reachy.use_real()
+
+    def spell_tutorial(self, message: dict) -> None:
+        """Reachy's short tutorial for the Spells page: made ready when the page
+        opens (and Reachy's daemon started, if none runs), said at Start, and
+        stopped when the round is called off or skipped."""
+        action = message.get("action")
+        if action == "prepare":
+            self.speaker.prepare()
+            if self.reachy.port is None and not self.reachy.daemon.running and not self.replaying:
+                # On its own thread: looking for a daemon can take half a second.
+                threading.Thread(target=self.reachy.start_daemon, args=(False,), name="reachy-start",
+                                 daemon=True).start()
+        elif action == "play":
+            self.speaker.tutorial(1 if int(message.get("players", 2)) == 1 else 2)
+        elif action == "stop":
+            self.speaker.stop()
+        else:
+            raise ValueError(f"unknown tutorial action {action!r}")
+
+    def _after_spells(self) -> None:
+        """What follows a spell the drone has flown to the end: back from a
+        hoop, Gita does a little spin (one turn, on the spot)."""
+        done, self.drones.spells_done = self.drones.spells_done, []
+        if "hoop" in done and self.gita_spins_after_hoop:
+            if self.gita.spin(1.0, "the drone is back from the hoop"):
+                self.notices.append("The drone is back from the hoop: Gita spins")
+            elif self.gita.gate.stopped:
+                self.notices.append("The drone is back from the hoop, but Gita is stopped: no spin")
+
     def drone_teleop(self, message: dict, now: float) -> None:
         index = message.get("index")
         sticks = Sticks(
@@ -752,6 +955,23 @@ class Engine:
             throttle=float(message.get("throttle", 0.0)),
         )
         self.drones.teleop(sticks, None if index is None else int(index), now)
+
+
+def _y_up_vector(v, y_up: bool) -> list[float]:
+    """A Motive point or direction in the Y-up frame the page uses, as the markers are."""
+    x, y, z = (float(c) for c in v)
+    return [round(x, 4), round(y, 4), round(z, 4)] if y_up else [round(x, 4), round(z, 4), round(-y, 4)]
+
+
+def _y_up_quaternion(body, y_up: bool) -> list[float]:
+    """A rigid body's orientation (x, y, z, w) in the Y-up frame the page uses.
+
+    Z-up rooms are turned -90 degrees about X, as the markers are (x, z, -y).
+    """
+    if y_up:
+        return [body.qx, body.qy, body.qz, body.qw]
+    h = 0.7071067811865476
+    return [h * (body.qx - body.qw), h * (body.qy + body.qz), h * (body.qz - body.qy), h * (body.qw + body.qx)]
 
 
 def monotonic() -> float:

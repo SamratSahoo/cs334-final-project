@@ -46,6 +46,65 @@ DATASETS = {
 
 CONTROL_HZ = 50.0
 TELEMETRY_HZ = 5.0
+# Reachy Mini Lite's board, as its USB serial chip shows itself (the daemon
+# looks for this and nothing else). A daemon that started before it was seen
+# stays in error; it is started again once the board appears.
+REACHY_USB = "1A86:55D3"
+USB_RETRY_SECONDS = 2.0
+# Start on the Spells page wakes Reachy unless it is awake already; if it is
+# not connected yet (its daemon still starting), it wakes once it is, within this.
+WAKE_PENDING_SECONDS = 60.0
+NO_USB = "No Reachy Mini serial port found"
+# On USB, but no motor answers (2026-11-29): its power supply is off or
+# unplugged, since USB powers only the electronics. The daemon stays in error
+# until it is started again, so it is started again every few seconds until
+# the motors answer.
+NO_MOTORS = "No motors detected"
+MOTOR_RETRY_SECONDS = 5.0
+NO_MOTORS_HELP = (
+    "Reachy is on USB, but none of its motors answer: plug in Reachy's own power supply and switch it on (USB "
+    "powers only its electronics, not its motors). It connects by itself within a few seconds of the motors "
+    "getting power."
+)
+# Reachy's serial port was already open in another program when the daemon
+# started (2026-11-29: a second daemon the dashboard launched at the same
+# moment, which then quit when port 8100 was taken). The daemon stays in error
+# after the port frees up, so it is started again every few seconds.
+PORT_BUSY = "Device or resource busy"
+PORT_BUSY_HELP = (
+    "Another program had Reachy's USB port open when its daemon started (often a second Reachy daemon, or the "
+    "Reachy Mini desktop app). Close it if one is open: Reachy connects by itself within a few seconds of the "
+    "port coming free."
+)
+NO_USB_HELP = (
+    "Reachy is not showing up on this laptop's USB: nothing with Reachy Mini's board (1a86:55d3) is plugged in "
+    "as far as macOS can tell. Make sure Reachy's own power supply is plugged in and switched on (without it the "
+    "board can keep resetting: on 2026-11-28 its USB-C port connected and dropped 2-3 times a second, never long "
+    "enough to be seen). Use the cable that came with it (some carry power only), straight into the laptop, and "
+    "if macOS asks whether to allow the accessory to connect, click Allow. It connects by itself as soon as it appears. "
+    "(A Reachy Mini Wireless, the one with a power switch, never shows up on USB: it connects over Wi-Fi.)"
+)
+
+
+def daemon_error(error: object) -> str | None:
+    """The daemon's own words, but for the errors everybody meets: what to do."""
+    text = str(error or "")
+    if NO_USB in text:
+        return NO_USB_HELP
+    if NO_MOTORS in text:
+        return NO_MOTORS_HELP
+    if PORT_BUSY in text:
+        return PORT_BUSY_HELP
+    return text or None
+
+
+def reachy_usb_present() -> bool:
+    """Whether Reachy Mini Lite's board is plugged in (its USB serial port)."""
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        return False
+    return any(f"VID:PID={REACHY_USB}" in (port.hwid or "").upper() for port in list_ports.comports())
 
 # Inside the documented hardware limits, leaving margin for the expressive
 # motion added on top of the gaze.
@@ -189,6 +248,15 @@ def http_json(url: str, method: str = "GET", timeout: float = 0.4) -> object | N
         return None
 
 
+def http_post(url: str, timeout: float = 2.0) -> bool:
+    request = urllib.request.Request(url, data=b"", method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return 200 <= response.status < 300
+    except OSError:
+        return False
+
+
 def find_daemon(ports: tuple[int, ...] | None = None) -> tuple[int, dict] | None:
     """Locate a running daemon, checking that it really is one.
 
@@ -273,8 +341,13 @@ class Reachy:
         self._seeded = False
         self._sharpness = 0.0  # 0 flowing .. 1 sharp; drives how snappy motion is.
         self._torque_on = False
+        self._wake_wanted_until = 0.0  # time.monotonic() until which a wake, if asleep, is wanted.
         self._mini = None
         self._jobs: queue.Queue = queue.Queue()
+        self._real_lock = threading.Lock()  # One swap to the real Reachy at a time.
+        # One daemon start at a time: the Spells page starts it from two threads
+        # at once, and two daemons fight over Reachy's serial port.
+        self._start_lock = threading.Lock()
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
 
@@ -311,8 +384,19 @@ class Reachy:
     def wake(self) -> None:
         self._jobs.put(("wake", None))
 
+    @property
+    def awake(self) -> bool:
+        """Its motors are on (the daemon's control mode); asleep, they are off."""
+        return (self.present or {}).get("control_mode") == "enabled"
+
+    def wake_if_asleep(self) -> None:
+        """Wake it unless it is awake already (Start, on the Spells page), so its
+        head moves as it speaks. Not connected yet: once it is."""
+        self._wake_wanted_until = time.monotonic() + WAKE_PENDING_SECONDS
+
     def sleep(self) -> None:
         self.mode = "off"
+        self._wake_wanted_until = 0.0
         self._jobs.put(("sleep", None))
 
     def center(self) -> None:
@@ -333,21 +417,47 @@ class Reachy:
         self._jobs.put(("cancel", None))
 
     def start_daemon(self, simulate: bool) -> None:
-        existing = find_daemon()
-        if existing:
-            self.message = f"Using the daemon already running on port {existing[0]}"
-            return
-        self.error = None
-        try:
-            self.daemon.start(simulate)
-            self.message = "Starting the daemon"
-        except OSError as exc:
-            self.error = f"Could not start the daemon: {exc}"
+        with self._start_lock:
+            # (A daemon started a moment ago may not answer yet; daemon.start then
+            # sees it running and starts no second one.)
+            existing = find_daemon()
+            if existing:
+                self.message = f"Using the daemon already running on port {existing[0]}"
+                return
+            self.error = None
+            try:
+                self.daemon.start(simulate)
+                self.message = "Starting the daemon"
+            except OSError as exc:
+                self.error = f"Could not start the daemon: {exc}"
 
     def stop_daemon(self) -> None:
         self.mode = "off"
         self._disconnect()
         self.daemon.stop()
+
+    def use_real(self) -> None:
+        """The Spells page uses the real Reachy only: start its daemon if none
+        runs, and swap a simulated one this dashboard started for the real one.
+        On a thread of its own (stopping a daemon can take seconds), one at a time."""
+        if self._real_lock.locked():
+            return
+
+        def swap() -> None:
+            with self._real_lock:
+                status = self.status or {}
+                simulated = bool(status.get("mockup_sim_enabled") or status.get("simulation_enabled"))
+                if self.status is None and not self.daemon.running:
+                    self.start_daemon(False)
+                elif simulated and self.daemon.running:
+                    self.message = "Swapping the simulated Reachy for the real one"
+                    self.stop_daemon()
+                    self.start_daemon(False)
+                elif simulated:
+                    self.message = (f"A simulated Reachy daemon this dashboard did not start runs on port {self.port}: "
+                                    "stop it to use the real Reachy")
+
+        threading.Thread(target=swap, name="reachy-real", daemon=True).start()
 
     # From the engine's tick.
 
@@ -423,12 +533,25 @@ class Reachy:
 
     def _telemetry_loop(self) -> None:
         period = 1.0 / TELEMETRY_HZ
+        retry_at = 0.0
         while not self._stop.wait(period):
             found = find_daemon()
             if not found:
                 self.port = self.status = self.present = None
                 continue
             self.port, self.status = found
+            error = str((self.status or {}).get("error") or "")
+            if NO_USB in error and time.monotonic() >= retry_at:
+                # Started before Reachy was plugged in (or seen): start it again once it is.
+                retry_at = time.monotonic() + USB_RETRY_SECONDS
+                if reachy_usb_present():
+                    self.message = "Reachy is plugged in now: starting it"
+                    http_post(f"http://127.0.0.1:{self.port}/api/daemon/start?wake_up=false")
+            elif (NO_MOTORS in error or PORT_BUSY in error) and time.monotonic() >= retry_at:
+                # Started before its motors had power, or while something else had
+                # its port open: try again until it connects.
+                retry_at = time.monotonic() + MOTOR_RETRY_SECONDS
+                http_post(f"http://127.0.0.1:{self.port}/api/daemon/start?wake_up=false")
             state = http_json(f"http://127.0.0.1:{self.port}/api/state/full")
             self.present = state if isinstance(state, dict) else None
 
@@ -524,6 +647,12 @@ class Reachy:
                 if self._mini is None:
                     assert self.port is not None
                     self._connect(self.port)
+                if self._wake_wanted_until > time.monotonic() and self.present is not None:
+                    self._wake_wanted_until = 0.0
+                    if not self.awake:
+                        self.message = "Waking Reachy for the game"
+                        self._run_job("wake", None)
+                    continue
                 try:
                     job, argument = self._jobs.get_nowait()
                 except queue.Empty:
@@ -556,7 +685,7 @@ class Reachy:
                 "state": status.get("state"),
                 "simulated": bool(status.get("mockup_sim_enabled") or status.get("simulation_enabled")),
                 "ours": self.daemon.running,
-                "error": status.get("error"),
+                "error": daemon_error(status.get("error")),
             },
             "motors": present.get("control_mode"),
             "yaw": head.get("yaw"),

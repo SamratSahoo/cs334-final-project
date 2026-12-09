@@ -286,8 +286,11 @@ class Sequencer:
     def section(self) -> str:
         return FORM[(max(self.step, 0) // (self.steps_per_bar * SECTION_BARS)) % len(FORM)]
 
-    def reset(self) -> None:
-        """A stop: silence, and the piece starts again from its top."""
+    def reset(self, fade_in: bool = False) -> None:
+        """A stop: silence, and the piece starts again from its top (fading in
+        from nothing, if asked, rather than at its usual loudness)."""
+        if fade_in:
+            self._loud = 0.0
         self.step = 0
         self.next_time = None
         self.level = 0

@@ -140,6 +140,9 @@ def drive_to(pose: tuple[float, float, float], goal, speed: float, limits: Drive
     return linear, angular
 
 
+# Turning in place for the Spells page lasts this long after it was last asked.
+TURN_KEEP_SECONDS = 3.0
+
 class GitaLink(Protocol):
     kind: str
 
@@ -299,6 +302,11 @@ class Gita:
         self._last_active = -math.inf
         self._spin_remaining = 0.0  # Radians left in a flourish spin.
         self._spin_rotations = max(1, int(settings.gita_spin_rotations))
+        # Turning in place (the Spells page: the hoop rides on Gita, so it turns
+        # with it), for as long as it is asked again in time.
+        self._turn_rate = 0.0  # rad/s, + turns left.
+        self._turn_until = -math.inf
+        self._was_turning = False
         # Follow mode (switched by a stab): the arrow keys drive Gita, whatever
         # its own mode was, and the drones ride along above it.
         self.keyed = False
@@ -364,6 +372,7 @@ class Gita:
         self.mode = "off"
         self.keyed, self._mode_before = False, "off"
         self._spin_remaining = 0.0
+        self._turn_until = -math.inf
         self.gate.emergency_stop()
         self.link.drive(0.0, 0.0, 0.0)
         self._last_active = time.monotonic()
@@ -431,14 +440,50 @@ class Gita:
         self.message = f"Spinning {self._spin_rotations}x"
         return True
 
+    def spin(self, rotations: float = 1.0, why: str = "") -> bool:
+        """A spin on the spot, whatever mode Gita is in (the Spells page's:
+        when the drone is back from a hoop). Not while a stop is latched, nor
+        while it is driven by the keys. Returns whether it spins."""
+        if self.gate.stopped or self.keyed:
+            return False
+        self._spin_remaining = max(0.0, float(rotations)) * 2.0 * math.pi
+        self.message = f"Spinning{f': {why}' if why else ''}"
+        return self._spin_remaining > 0.0
+
     @property
     def spinning(self) -> bool:
         return self._spin_remaining > 0.0
+
+    def turn_in_place(self, rate: float, now: float, keep: float = TURN_KEEP_SECONDS) -> bool:
+        """Turn on the spot at `rate` rad/s (+ is left) until `keep` seconds
+        from now: the Spells page asks again every second while it is open, so
+        Gita stops by itself soon after it closes. Not while a stop is latched,
+        nor while it is driven by the keys. Returns whether it turns."""
+        if self.gate.stopped or self.keyed:
+            return False
+        limit = self.gate.limits.max_angular
+        self._turn_rate = max(-limit, min(limit, float(rate)))
+        self._turn_until = now + keep
+        return True
+
+    def stop_turning(self, now: float) -> None:
+        if self._turn_until > now:
+            self.gate.command(0.0, 0.0, now=now)
+        self._turn_until = -math.inf
+
+    def turning(self, now: float) -> bool:
+        return self._turn_until > now
 
     def update(self, dt: float, now: float, wand: WandFeatures, music: Music) -> None:
         if self._spin_remaining > 0.0:
             # A flourish spin overrides normal control until it has turned enough.
             self.gate.command(0.0, self.gate.limits.max_spin_angular, now=now, spin=True)
+        elif self._turn_until > now and not self.keyed:
+            self.gate.command(0.0, self._turn_rate, now=now)
+            self._was_turning = True
+        elif self._was_turning:
+            self._was_turning = False  # No longer asked: it stops.
+            self.gate.command(0.0, 0.0, now=now)
         elif self.mode == "wand" and self.style == "point" and wand.tracked:
             self.gate.command(*self._point(now), now=now)
         elif self.mode == "wand":
@@ -472,6 +517,7 @@ class Gita:
             "stale": self.gate.stale,
             "stopped": self.gate.stopped,
             "maxSpeed": self.gate.limits.max_linear,
+            "turning": self._was_turning,  # Turning in place (the Spells page).
             "message": self.message,
             "linkError": self.link_error,
             "link": self.link.status(),

@@ -18,8 +18,12 @@ def _section(count: int, body: bytes, sized: bool) -> bytes:
     return struct.pack("<i", count) + size + body
 
 
-def _rigid_body() -> bytes:
-    return struct.pack("<i3f4ffh", 7, 1, 2, 3, 0, 0, 0, 1, 0.001, 1)
+def _rigid_body(body: tuple | None = None) -> bytes:
+    """(id, x, y, z, qx, qy, qz, qw, tracked); a fixed one by default."""
+    if body is None:
+        return struct.pack("<i3f4ffh", 7, 1, 2, 3, 0, 0, 0, 1, 0.001, 1)
+    body_id, x, y, z, qx, qy, qz, qw, tracked = body
+    return struct.pack("<i3f4ffh", body_id, x, y, z, qx, qy, qz, qw, 0.0004, 1 if tracked else 0)
 
 
 def encode_frame(
@@ -28,6 +32,7 @@ def encode_frame(
     major: int,
     minor: int,
     rigid_bodies: int = 0,
+    bodies: list[tuple] | None = None,
     skeletons: int = 0,
     assets: int = 0,
     marker_sets: bool = True,
@@ -46,7 +51,10 @@ def encode_frame(
 
     legacy = legacy or []
     out += _section(len(legacy), b"".join(struct.pack("<3f", *p) for p in legacy), sized)
-    out += _section(rigid_bodies, _rigid_body() * rigid_bodies, sized)
+    if bodies:
+        out += _section(len(bodies), b"".join(_rigid_body(b) for b in bodies), sized)
+    else:
+        out += _section(rigid_bodies, _rigid_body() * rigid_bodies, sized)
 
     skeleton = struct.pack("<ii", 1, 2) + _rigid_body() * 2
     out += _section(skeletons, skeleton * skeletons, sized)

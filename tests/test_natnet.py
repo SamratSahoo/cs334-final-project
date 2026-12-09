@@ -123,3 +123,19 @@ def test_client_learns_version_then_receives_frames_over_udp():
             client.stop()
     assert received[0].number == 7
     assert received[0].markers[0].y == pytest.approx(1.5)
+
+
+@pytest.mark.parametrize("major,minor", VERSIONS)
+def test_rigid_bodies_decode_with_their_pose_and_tracking(major, minor):
+    """The Spells page's wands are rigid bodies: ID, pose and whether tracked."""
+    wands = [(1, 0.5, 1.2, -0.3, 0.0, 0.7071, 0.0, 0.7071, True), (2, -1.0, 0.9, 2.0, 0, 0, 0, 1, False)]
+    payload = encode_frame(5, WAND, major, minor, bodies=wands, skeletons=1, assets=1)
+    frame = parse_frame(payload, major, minor)
+    assert frame.rigid_body_count == 2
+    first, second = frame.rigid_bodies
+    assert (first.id, second.id) == (1, 2)
+    assert (first.x, first.y, first.z) == pytest.approx((0.5, 1.2, -0.3))
+    assert (first.qy, first.qw) == pytest.approx((0.7071, 0.7071))
+    assert first.tracked and not second.tracked
+    # The markers after them are still read right.
+    assert frame.markers[1].y == pytest.approx(1.2)

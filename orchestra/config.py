@@ -16,21 +16,26 @@ SETTINGS_PATH = STATE_DIR / "settings.json"
 FRONTEND_DIST = ROOT / "frontend" / "dist"
 DAEMON_LOG = STATE_DIR / "reachy-daemon.log"
 LOG_DIR = STATE_DIR / "logs"  # Flight recordings, one per session.
+LEADERBOARD_DIR = STATE_DIR / "leaderboard"  # Spells rounds: points and Leviosa photos.
 
 DEFAULT_PORT = 8840
 
 # Motive PCs, from the SRC OptiTrack onboarding notes. OceanWalk publishes no
-# streaming address, so it needs one entered by hand.
+# streaming address, so it needs one entered by hand. "up" is which axis that
+# room's Motive streams up, where it is known (seen 2026-11-07): those rooms
+# are read that way, with no guessing from the markers in view (a guess from a
+# room with little on the floor once read the Dance Studio as Z up).
 MOTIVE_ROOMS = [
-    {"id": "dance", "name": "Dance Studio", "ip": "172.24.68.67", "license": "Unlimited"},
+    {"id": "dance", "name": "Dance Studio", "ip": "172.24.68.67", "license": "Unlimited", "up": "y"},
     {"id": "field", "name": "Field & Construction", "ip": "172.24.68.77", "license": "Unlimited"},
     {"id": "domestic", "name": "Domestic Suite", "ip": "172.24.69.66", "license": "Tracker"},
-    {"id": "kitchen", "name": "Kitchen", "ip": "172.24.69.102", "license": "Tracker"},
+    {"id": "kitchen", "name": "Kitchen", "ip": "172.24.69.102", "license": "Tracker", "up": "z"},
     {"id": "logistics", "name": "Logistics & Manufacturing", "ip": "172.24.69.108", "license": "Tracker"},
     {"id": "custom", "name": "Other", "ip": "", "license": ""},
 ]
 
-GITA_ROBOTS = [{"id": 1, "name": "Packard"}, {"id": 3, "name": "Rosie"}]
+# Robot 2 is not in the onboarding notes, but a bridge appeared as /gita_2 on 2026-11-28.
+GITA_ROBOTS = [{"id": 1, "name": "Packard"}, {"id": 2, "name": "Gita 2"}, {"id": 3, "name": "Rosie"}]
 
 
 @dataclass
@@ -78,6 +83,8 @@ class Settings:
     # The band the wand's up-and-down range maps onto, metres.
     drone_height_min: float = 0.5
     drone_height_max: float = 1.3
+    # Each drone's rigid body in Motive (Streaming ID), set by hand; None: found as it rises.
+    drone_bodies: list = field(default_factory=lambda: [None, None, None])
 
     meter: int = 4
     # A major pentatonic melody over full major triads: in F, F - Dm - Bb - C,

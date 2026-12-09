@@ -5,9 +5,15 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build"
+    "build": "tsc --noEmit && vite build",
+    "test": "esbuild tests/run.ts --bundle --platform=node --format=esm --log-level=warning --outfile=node_modules/.cache/spells-test.mjs && node node_modules/.cache/spells-test.mjs quick",
+    "test:vision": "esbuild tests/run.ts --bundle --platform=node --format=esm --log-level=warning --outfile=node_modules/.cache/spells-test.mjs && node node_modules/.cache/spells-test.mjs vision",
+    "clip": "esbuild tests/clip.ts --bundle --platform=node --format=esm --log-level=warning --outfile=node_modules/.cache/clip.mjs && node node_modules/.cache/clip.mjs"
   },
   "dependencies": {
+    "@fontsource/cinzel": "5.3.0",
+    "@fontsource/cormorant-garamond": "5.3.0",
+    "@mediapipe/tasks-vision": "1.2.2",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "three": "^0.176.0"
@@ -17,6 +23,7 @@
     "@types/react-dom": "^19.1.0",
     "@types/three": "^0.176.0",
     "@vitejs/plugin-react": "^4.5.0",
+    "esbuild": "0.25.12",
     "typescript": "^5.8.0",
     "vite": "^6.3.0"
   }

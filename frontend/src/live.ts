@@ -36,6 +36,7 @@ class Live {
 
   private socket: WebSocket | null = null;
   private receivedAt = 0;
+  private tickListeners = new Set<(state: Tick, receivedAt: number) => void>();
   private noticeTimer = 0;
 
   connect() {
@@ -63,6 +64,15 @@ class Live {
   now(): number {
     if (!this.state) return 0;
     return this.state.t + (performance.now() - this.receivedAt) / 1000;
+  }
+
+  // Told of every tick as it arrives (with performance.now() then), for what
+  // must see each one, such as the Spells page's mocap wands.
+  onTick(listener: (state: Tick, receivedAt: number) => void) {
+    this.tickListeners.add(listener);
+    return () => {
+      this.tickListeners.delete(listener);
+    };
   }
 
   setNotice(text: string) {
@@ -115,7 +125,9 @@ class Live {
   private tick(state: Tick, notes: Note[], beats: BeatEvent[]) {
     this.state = state;
     this.receivedAt = performance.now();
+    for (const listener of this.tickListeners) listener(state, this.receivedAt);
     audio.sync(state.t);
+    audio.hush(!!(state.speech?.speaking || state.speech?.pending));
     for (const note of notes) audio.play(note);
 
     const horizon = state.t - HISTORY_SECONDS;

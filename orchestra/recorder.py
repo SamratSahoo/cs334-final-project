@@ -11,6 +11,9 @@ is one gzip-compressed JSON-lines file,
     {"k": "notes",  "t": ..., "n": [...]}   notes the composer played
     {"k": "note",   "t": ..., "text": ...}  notices shown on the page
     {"k": "config", "t": ..., "settings": {...}}   at the start and on each change
+    {"k": "spells", "t": ..., "e": {...}}   the Spells page's own state and events:
+                    its wands, strokes (3D points, what they read as), outcomes,
+                    the game and the round (see frontend/src/spells/engine.ts)
 
 ``t`` is the engine's monotonic clock, the one every state timestamp uses.
 Writing happens on a thread of its own, so a slow disk never holds up the
@@ -96,9 +99,12 @@ class Recorder:
     # What gets recorded.
 
     def frame(self, t: float, frame) -> None:
-        self._put({"k": "frame", "t": t, "n": frame.number,
-                   "m": [[m.id, round(m.x, 5), round(m.y, 5), round(m.z, 5), int(m.labeled)] for m in frame.markers]},
-                  droppable=True)
+        entry = {"k": "frame", "t": t, "n": frame.number,
+                 "m": [[m.id, round(m.x, 5), round(m.y, 5), round(m.z, 5), int(m.labeled)] for m in frame.markers]}
+        if frame.rigid_bodies:
+            entry["r"] = [[b.id, round(b.x, 5), round(b.y, 5), round(b.z, 5), round(b.qx, 5), round(b.qy, 5),
+                           round(b.qz, 5), round(b.qw, 5), int(b.tracked)] for b in frame.rigid_bodies]
+        self._put(entry, droppable=True)
 
     def state(self, t: float, snapshot: dict) -> None:
         self._put({"k": "state", "t": t, "s": snapshot})
@@ -112,6 +118,10 @@ class Recorder:
 
     def notice(self, t: float, text: str) -> None:
         self._put({"k": "note", "t": t, "text": text})
+
+    def spells(self, t: float, event: dict) -> None:
+        # Its periodic state may be dropped if the disk falls behind; its events not.
+        self._put({"k": "spells", "t": t, "e": event}, droppable=event.get("what") == "state")
 
     def config(self, t: float, settings: dict) -> None:
         self._put({"k": "config", "t": t, "settings": settings})
