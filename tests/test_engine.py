@@ -1,5 +1,6 @@
 """Runs the whole loop on simulated frames, in virtual time."""
 
+import time
 from pathlib import Path
 
 import numpy as np
@@ -168,6 +169,31 @@ def test_stop_silences_the_music_and_clearing_it_brings_it_back(engine):
     engine.clear_stop()
     conduct_for(engine, 2.0, start=now)
     assert engine.take_events()[0]
+
+
+def test_the_music_holds_while_reachy_explains_the_game_then_fades_back_in(engine):
+    """The Spells page's tutorial is heard on its own: no music from Start
+    until Reachy has finished (or been skipped), then the piece from its top,
+    from nothing up."""
+    def idle(seconds: float, start: float) -> tuple[list[dict], float]:
+        steps = int(seconds / 0.01)
+        for i in range(steps):
+            engine.tick(start + i * 0.01)
+        return engine.take_events()[0], start + steps * 0.01
+
+    notes, now = idle(4.0, 100.0)
+    assert notes  # The music plays even with no one conducting.
+    loud = max(n["g"] for n in notes)
+
+    engine.speaker.until = time.monotonic() + 60.0  # Reachy is saying the tutorial.
+    notes, now = idle(3.0, now)
+    assert notes == []
+
+    engine.speaker.stop()  # Said (or skipped).
+    first, now = idle(0.6, now)
+    assert first and max(n["g"] for n in first) < 0.5 * loud  # Fading in, not straight back at full.
+    later, now = idle(8.0, now)
+    assert max(n["g"] for n in later) > 0.8 * loud
 
 
 def test_closing_the_last_tab_releases_the_robots(engine):

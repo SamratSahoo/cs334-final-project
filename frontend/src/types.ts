@@ -27,7 +27,9 @@ export interface Tick {
   circling: boolean; // The wand is tracing circles: backflips, and the music dresses up.
   followGita: boolean; // Switched by a stab: the wand steers Gita, and the drones ride on it.
   // Reachy's voice (the Spells page's tutorial): speaking now, through Reachy or the laptop, how long left.
-  speech: { speaking: boolean; via: "reachy" | "laptop" | ""; left: number; what: string; error: string };
+  // Pending: asked to speak and about to (its speech being made, or Reachy's daemon awaited). The music
+  // holds while it is pending or speaking.
+  speech: { speaking: boolean; pending?: boolean; via: "reachy" | "laptop" | ""; left: number; what: string; error: string };
   mocap: {
     source: "sim" | "natnet" | "relay" | "replay";
     fps: number;

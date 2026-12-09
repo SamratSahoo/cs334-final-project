@@ -467,8 +467,7 @@ class Hub:
         elif kind == "drones.identify":
             drones.identify(int(message["index"]))
         elif kind == "drones.body":
-            body = message.get("body")
-            drones.set_body(int(message["index"]), None if body is None else int(body))
+            drones.set_body(int(message["index"]), message.get("body"))  # Checks the ID itself.
             engine.save()
         else:
             log.warning("Ignoring unknown message %r", kind)
@@ -630,6 +629,12 @@ def create_app(
             raise HTTPException(404, "No such entry")
         return {"removed": entry_id}
 
+    @app.delete("/api/leaderboard")
+    async def leaderboard_clear(request: Request) -> dict:
+        if not origin_allowed(request.headers.get("origin")):
+            raise HTTPException(403, "Cross-site clear refused")
+        return {"cleared": board.clear()}
+
     app.mount("/sounds", StaticFiles(directory=sounds_dir), name="sounds")
 
     if (dist / "assets").exists():
@@ -640,7 +645,9 @@ def create_app(
         page = dist / "index.html"
         if not page.exists():
             raise HTTPException(503, "The dashboard is not built. Start it with ./run.sh")
-        return FileResponse(page)
+        # Always asked afresh: a cached page names the last build's script, so a
+        # rebuild would not show. The scripts' names carry their hash; they may cache.
+        return FileResponse(page, headers={"Cache-Control": "no-cache"})
 
     return app
 

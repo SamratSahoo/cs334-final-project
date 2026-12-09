@@ -46,12 +46,12 @@ DAEMON_WAIT = 4.0
 
 # The tutorial, for one player or two: what the game is, the spells, and how to win.
 TUTORIAL = {
-    2: ("Welcome to Spellbound Flight! I'm Reachy, your guide. Twirl your wands in loops to cast Leviosa. "
+    2: ("Welcome to Timeless! I'm Reachy, your guide. Twirl your wands in loops to cast Leviosa. "
         "That wakes the drone and starts your two-minute clock. Then draw spells in the air, and hold still "
         "to cast them. Lines, triangles and circles make the drone dance and fill your mana. Cast them together "
         "for bonus mana. With full mana, draw a square, then a heart, then a star, to fly the drone through "
         "the hoop. Every hoop scores a point. Ready? Raise your wands!"),
-    1: ("Welcome to Spellbound Flight! I'm Reachy, your guide. Twirl your wand in loops to cast Leviosa. "
+    1: ("Welcome to Timeless! I'm Reachy, your guide. Twirl your wand in loops to cast Leviosa. "
         "That wakes the drone and starts your two-minute clock. Then draw spells in the air, and hold still "
         "to cast them. Lines, triangles and circles make the drone dance and fill your mana. With full mana, "
         "draw a square, then a heart, then a star, to fly the drone through the hoop. Every hoop scores a "
@@ -150,6 +150,9 @@ class Speaker:
         self._afplay: subprocess.Popen | None = None
         self._lock = threading.Lock()
         self._turn = 0  # Each say() is a turn; a stop or a newer say() ends an older one.
+        # The turn about to speak (its speech being made, or Reachy's daemon
+        # awaited), 0 if none: the music holds for it as it does for the speech.
+        self._pending = 0
 
     def prepare(self) -> None:
         """Make the tutorial's speech ahead of time (off the engine's thread)."""
@@ -167,23 +170,30 @@ class Speaker:
     def say(self, text: str, what: str = "") -> None:
         with self._lock:
             self._turn += 1
-            turn = self._turn
+            turn = self._pending = self._turn
         self._stop_playing()
         threading.Thread(target=self._say, args=(text, what, turn), name="speech", daemon=True).start()
 
     def stop(self) -> None:
         with self._lock:
             self._turn += 1
+            self._pending = 0
         self._stop_playing()
 
     @property
     def speaking(self) -> bool:
         return time.monotonic() < self.until
 
+    @property
+    def busy(self) -> bool:
+        """Speaking, or about to: from the moment it is asked to say something
+        until it has finished (or given up), so nothing else is heard over it."""
+        return self._pending != 0 or self.speaking
+
     def status(self) -> dict:
         left = max(0.0, self.until - time.monotonic())
-        return {"speaking": left > 0, "via": self.via if left > 0 else "", "left": round(left, 1),
-                "what": self.what if left > 0 else "", "error": self.error}
+        return {"speaking": left > 0, "pending": self._pending != 0, "via": self.via if left > 0 else "",
+                "left": round(left, 1), "what": self.what if left > 0 else "", "error": self.error}
 
     # On its own thread.
 
@@ -199,7 +209,20 @@ class Speaker:
             return None
         return self.reachy.port
 
+    def _begun(self, turn: int) -> None:
+        """The turn's speech has begun (self.until is set first, so it is never
+        neither pending nor speaking), or never will."""
+        with self._lock:
+            if self._pending == turn:
+                self._pending = 0
+
     def _say(self, text: str, what: str, turn: int) -> None:
+        try:
+            self._speak(text, what, turn)
+        finally:
+            self._begun(turn)  # (Gave up: no speech, no player. Begun already: no change.)
+
+    def _speak(self, text: str, what: str, turn: int) -> None:
         try:
             path = render(text, self.folder, self.models)
         except Exception as exc:
@@ -219,6 +242,7 @@ class Speaker:
             _post(f"{base}/wobbling/enable")
             self.via, self.what, self.error = "reachy", what, ""
             self.until = time.monotonic() + length
+            self._begun(turn)
             time.sleep(length + 0.3)
             if self._current(turn) or not self.speaking:
                 _post(f"{base}/wobbling/disable")
@@ -233,6 +257,7 @@ class Speaker:
             self._afplay = play_on_laptop(path)
         self.via, self.what = "laptop", what
         self.until = time.monotonic() + length
+        self._begun(turn)
 
     def _stop_playing(self) -> None:
         was_reachy = self.via == "reachy" and self.speaking

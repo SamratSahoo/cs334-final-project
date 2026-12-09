@@ -622,6 +622,17 @@ def test_one_rigid_body_is_one_drone():
         fleet.set_body(5, 3)
 
 
+def test_a_typed_streaming_id_must_be_a_whole_number():
+    fleet = Engine(Settings(drone_count=3), SoundBank(SOUNDS), persist=False).drones
+    for bad in (3.5, -1, True, float("nan"), "abc"):
+        with pytest.raises(ValueError):
+            fleet.set_body(0, bad)
+    assert fleet.body_pins == [None, None, None]
+    fleet.set_body(0, 57.0)  # JSON may carry it as a float.
+    fleet.set_body(2, "12")
+    assert fleet.body_pins == [57, None, 12] and fleet.settings.drone_bodies == [57, None, 12]
+
+
 def test_saved_rigid_bodies_come_back_with_the_settings():
     engine = Engine(Settings(drone_count=1, drone_bodies=[57, None, 12]), SoundBank(SOUNDS), persist=False)
     assert engine.drones.body_pins == [57, None, 12]

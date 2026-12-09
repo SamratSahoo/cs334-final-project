@@ -127,6 +127,7 @@ class Live {
     this.receivedAt = performance.now();
     for (const listener of this.tickListeners) listener(state, this.receivedAt);
     audio.sync(state.t);
+    audio.hush(!!(state.speech?.speaking || state.speech?.pending));
     for (const note of notes) audio.play(note);
 
     const horizon = state.t - HISTORY_SECONDS;

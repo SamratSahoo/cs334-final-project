@@ -89,3 +89,14 @@ class Leaderboard:
             self._write(kept)
             self.photo_path(entry_id).unlink(missing_ok=True)
         return True
+
+    def clear(self) -> int:
+        """Remove every entry and every photo; returns how many entries there were."""
+        with self._lock:
+            count = len(self._read())
+            self._write([])
+            # The folder is the leaderboard's own, so any JPEG in it is a photo,
+            # including one left behind by a write that failed partway.
+            for photo in self.folder.glob("*.jpg"):
+                photo.unlink(missing_ok=True)
+        return count

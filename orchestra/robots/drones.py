@@ -1767,12 +1767,17 @@ class DroneFleet:
         pin = self.body_pins[index] if 0 <= index < len(self.body_pins) else None
         return pin if pin is not None else self.body_bindings.get(index)
 
-    def set_body(self, index: int, body: int | None) -> None:
-        """Set (or, with None, unset) which rigid body a drone is. One body is one drone."""
+    def set_body(self, index: int, body: int | float | str | None) -> None:
+        """Set (or, with None, unset) which rigid body a drone is, by its
+        Streaming ID. One body is one drone."""
         if not 0 <= index < MAX_DRONES:
             raise ValueError(f"no drone {index}")
-        body = None if body is None else int(body)
         if body is not None:
+            # Typed on the page: a whole number, never rounded into another drone's ID.
+            number = float(body)
+            if isinstance(body, bool) or not number.is_integer() or number < 0:
+                raise ValueError(f"a Streaming ID is a whole number, 0 or more, not {body!r}")
+            body = int(number)
             self.body_pins = [None if p == body else p for p in self.body_pins]
             for other, bound in list(self.body_bindings.items()):
                 if bound == body and other != index:

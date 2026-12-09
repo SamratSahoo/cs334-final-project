@@ -179,5 +179,60 @@ def test_opening_the_spells_page_starts_reachys_daemon_once_if_none_is_running(m
 def test_the_page_is_told_when_reachy_is_speaking():
     engine = Engine(Settings(), SoundBank(SOUNDS), persist=False)
     speech = engine.snapshot(0.0)["speech"]
-    assert speech == {"speaking": False, "via": "", "left": 0.0, "what": "", "error": ""}
+    assert speech == {"speaking": False, "pending": False, "via": "", "left": 0.0, "what": "", "error": ""}
     json.dumps(engine.snapshot(0.0))
+
+
+@pytest.fixture
+def slow_render(tmp_path, monkeypatch):
+    """Speech that takes as long to make as the test wants (a Kokoro render
+    not yet cached), then a 2-second clip; or that cannot be made at all."""
+    clip = tmp_path / "clip.wav"
+    with wave.open(str(clip), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(b"\0\0" * 16000)
+    gate = threading.Event()
+    fail = []
+
+    def render(text, folder, models=None):
+        gate.wait(5.0)
+        if fail:
+            raise OSError("disk full")
+        return clip
+    monkeypatch.setattr(speech_module, "render", render)
+    return SimpleNamespace(release=gate.set, fail=lambda: fail.append(True))
+
+
+def test_it_counts_as_busy_from_the_moment_it_is_asked_until_it_has_finished(laptop, slow_render, tmp_path):
+    """So the music can hold for the whole tutorial: while its speech is still
+    being made, or Reachy's daemon awaited, as well as while it is said."""
+    speaker = Speaker(SimpleNamespace(port=None, status=None), folder=tmp_path)
+    assert not speaker.busy
+    speaker.tutorial(2)
+    status = speaker.status()
+    assert speaker.busy and status["pending"] and not status["speaking"]
+    slow_render.release()
+    assert wait_for(lambda: speaker.speaking)
+    assert speaker.busy and not speaker.status()["pending"]  # Never neither, on the way.
+    assert wait_for(lambda: not speaker.busy, 4.0)  # Done: the clip has been said.
+
+
+def test_a_skip_while_it_is_still_getting_ready_ends_the_wait_and_nothing_is_said(laptop, slow_render, tmp_path):
+    speaker = Speaker(SimpleNamespace(port=None, status=None), folder=tmp_path)
+    speaker.tutorial(1)
+    speaker.stop()
+    assert not speaker.busy
+    slow_render.release()
+    time.sleep(0.6)  # (Past DAEMON_WAIT: it would have spoken by now.)
+    assert laptop == [] and not speaker.busy
+
+
+def test_speech_that_cannot_be_made_does_not_leave_it_busy(laptop, slow_render, tmp_path):
+    speaker = Speaker(SimpleNamespace(port=None, status=None), folder=tmp_path)
+    speaker.tutorial(2)
+    slow_render.fail()
+    slow_render.release()
+    assert wait_for(lambda: not speaker.busy, 2.0)
+    assert "disk full" in speaker.status()["error"] and laptop == []

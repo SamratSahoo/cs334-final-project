@@ -11,6 +11,7 @@
 // new frame as a small picture, which costs it next to nothing.
 
 import { useEffect, useReducer } from "react";
+import { audio } from "../audio";
 import { live } from "../live";
 import type { Tick } from "../types";
 import { type Outcome, SpellGame } from "./game";
@@ -68,6 +69,9 @@ export interface SpellSettings {
   gitaTurn: boolean;
   gitaTurnRate: number;
   tutorial: boolean; // At Start, Reachy explains the game (about 30 s).
+  // Start (and Free play) turn the sound on: the orchestra's music, as on the
+  // Perform page, held while Reachy explains the game and fading in after.
+  music: boolean;
   window: number; // Seconds to cast together.
   debug: boolean; // Show what the wand finder sees.
   finder: FinderSettings;
@@ -88,6 +92,7 @@ const DEFAULTS: SpellSettings = {
   gitaTurn: false,
   gitaTurnRate: 15,
   tutorial: true,
+  music: true,
   window: 3,
   debug: false,
   finder: { ...DEFAULT_FINDER },
@@ -535,7 +540,9 @@ class SpellEngine {
     this.round.start();
     this.recordRound();
     live.send({ type: "reachy.wake", ifAsleep: true }); // Reachy speaks the tutorial, its head moving: awake, not slumped.
+    // The tutorial first: the server holds the music until it has been said.
     if (this.settings.tutorial) live.send({ type: "spells.tutorial", action: "play", players: this.settings.players });
+    this.soundOn();
     this.applyGameOptions();
     if (this.camera !== "on") void this.booth.open(this.settings.deviceId);
     clearInterval(this.roundTimer);
@@ -550,6 +557,12 @@ class SpellEngine {
   playFree() {
     this.newGame();
     this.freePlay = true;
+    this.soundOn();
+  }
+
+  // The music, from a click (browsers allow sound to start only from one).
+  private soundOn() {
+    if (this.settings.music && !audio.enabled) void audio.enable();
   }
 
   // Back to the start screen.
@@ -563,7 +576,7 @@ class SpellEngine {
     if (this.round.state === "off") return;
     this.log("round", { event: "cancelled", points: this.round.points, hoops: this.round.hoops });
     this.droneSay({ action: "land" });
-    if (live.state?.speech?.speaking) this.skipTutorial();
+    if (live.state?.speech?.speaking || live.state?.speech?.pending) this.skipTutorial();
     this.stopRecordingOnceDown();
     this.round.cancel();
     clearInterval(this.roundTimer);

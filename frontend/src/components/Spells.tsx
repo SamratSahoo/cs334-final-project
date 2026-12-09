@@ -1127,6 +1127,10 @@ function SettingsPanel({ onClose }: { onClose: () => void }) {
           <input type="checkbox" checked={st.tutorial} onChange={(event) => s.update({ tutorial: event.target.checked })} />
           Reachy explains the game when Start is pressed (about 30 s; the laptop speaks if Reachy is not there)
         </label>
+        <label className="row check">
+          <input type="checkbox" checked={st.music} onChange={(event) => s.update({ music: event.target.checked })} />
+          Start turns the music on (the Perform page's music; quiet while Reachy explains the game, then it fades in)
+        </label>
 
         <h4>Game</h4>
         <Slider
@@ -1151,52 +1155,121 @@ function SettingsPanel({ onClose }: { onClose: () => void }) {
   );
 }
 
+// The drones by controller, as the backend names them (COLORS in robots/drones.py):
+// Red is on the first controller found, Blue the second, Orange the third.
+const DRONE_NAMES = ["Red", "Blue", "Orange"] as const;
+
 // Which rigid body in Motive each drone is: found as it rises at takeoff, or
-// set here by its Streaming ID.
+// set here by its Streaming ID. It can be typed before the drones or the mocap
+// are connected; the backend keeps it with the settings.
 function DroneBodies() {
   const s = useSpells(2);
   const drones = live.state?.drones;
-  if (!drones || drones.kind !== "usb" || !drones.drones.length) {
-    return <p className="hint">Each drone's rigid body can be chosen here once the real drones are connected.</p>;
-  }
+  if (!drones) return <p className="hint">Not connected to the dashboard.</p>;
+  const real = drones.kind === "usb" ? drones.drones : [];
+  // The real drones plugged in, else every controller's drone, so an ID can be set ahead.
+  const rows = real.length
+    ? real.map((d) => ({ index: d.index, name: d.color as string, found: d.body }))
+    : DRONE_NAMES.map((name, index) => ({ index, name: name as string, found: null }));
+  // Suggestions: the rigid bodies Motive streams, wands last.
   const bodies = [...s.mocap.bodies.values()].sort((a, b) => Number(a.line === true) - Number(b.line === true) || a.id - b.id);
-  const label = (b: BodyInfo) => {
-    const what = b.line === true ? "a wand" : b.line === false ? `${b.markers} markers, spread out` : "shape not known";
-    return `ID ${b.id} · ${what}${b.tracked ? "" : " · out of view"}`;
-  };
+  const listId = "drone-body-ids";
   return (
     <>
-      {drones.drones.map((d) => {
-        const pin = drones.bodyPins[d.index] ?? null;
-        return (
-          <label className="row" key={d.index}>
-            <span className="grow">
-              {d.color}'s rigid body
-              {d.body !== null && pin === null ? <span className="body-shape"> · found: ID {d.body}</span> : null}
-            </span>
-            <select
-              aria-label={`${d.color}'s rigid body`}
-              value={pin === null ? "auto" : String(pin)}
-              onChange={(event) =>
-                live.send({ type: "drones.body", index: d.index, body: event.target.value === "auto" ? null : Number(event.target.value) })
-              }
-            >
-              <option value="auto">Found as it rises</option>
-              {bodies.map((b) => (
-                <option key={b.id} value={b.id}>
-                  {label(b)}
-                </option>
-              ))}
-              {pin !== null && !s.mocap.bodies.has(pin) && <option value={pin}>ID {pin} (not seen)</option>}
-            </select>
-          </label>
-        );
-      })}
+      <datalist id={listId}>
+        {bodies.map((b) => (
+          <option key={b.id} value={b.id} label={bodyLabel(b)} />
+        ))}
+      </datalist>
+      {rows.map((row) => (
+        <DroneBodyField
+          key={row.index}
+          index={row.index}
+          name={row.name}
+          pin={drones.bodyPins[row.index] ?? null}
+          found={row.found}
+          listId={listId}
+        />
+      ))}
       <p className="hint">
-        A drone that is a rigid body in Motive is followed by it. Left to itself, the dashboard takes the rigid body that
-        rises as the drone takes off (never a wand); choose its Streaming ID here to be sure.
+        Type the Streaming ID Motive gives each drone's rigid body, and the drone is followed by it from takeoff. Left
+        empty, the dashboard takes the rigid body that rises as the drone takes off (never a wand).
+        {real.length ? "" : " Red is the drone on the first controller plugged in, Blue the second, Orange the third."}
       </p>
     </>
+  );
+}
+
+const bodyLabel = (b: BodyInfo) => {
+  const what = b.line === true ? "a wand" : b.line === false ? `${b.markers} markers, spread out` : "shape not known";
+  return `ID ${b.id} · ${what}${b.tracked ? "" : " · out of view"}`;
+};
+
+function DroneBodyField({
+  index,
+  name,
+  pin,
+  found,
+  listId,
+}: {
+  index: number;
+  name: string;
+  pin: number | null;
+  found: number | null;
+  listId: string;
+}) {
+  const id = useId();
+  const [draft, setDraft] = useState<string | null>(null); // While typing; null shows the saved ID.
+  const text = draft ?? (pin === null ? "" : String(pin));
+  const value = text.trim() === "" ? null : Number(text);
+  const valid = value === null || (Number.isInteger(value) && value >= 0);
+  const commit = () => {
+    if (draft === null) return;
+    setDraft(null);
+    if (valid && value !== pin) live.send({ type: "drones.body", index, body: value });
+  };
+  // What the mocap says about the ID saved.
+  let note: ReactNode;
+  if (draft !== null && !valid) {
+    note = <span className="body-warn">A Streaming ID is a whole number</span>;
+  } else if (pin === null) {
+    note = found !== null ? `Found as it rose: ID ${found}` : "Empty: found as it rises at takeoff";
+  } else if (!spells.mocap.receiving) {
+    note = "Saved. Motive is not streaming here yet to check it.";
+  } else {
+    const body = spells.mocap.bodies.get(pin);
+    const now = (live.state?.t ?? 0) * 1000;
+    if (!body) note = <span className="body-warn">Motive is not streaming a rigid body {pin}</span>;
+    else if (body.line === true) note = <span className="body-warn">ID {pin} is shaped like a wand</span>;
+    else if (body.tracked && now - body.seenAt < 500) note = <span className="body-seen">In view</span>;
+    else note = <span className="body-lost">Out of view</span>;
+  }
+  return (
+    <div className="drone-body">
+      <div className="row">
+        <label className="grow" htmlFor={id}>
+          {name}'s Streaming ID
+        </label>
+        <input
+          id={id}
+          type="number"
+          min={0}
+          step={1}
+          inputMode="numeric"
+          placeholder="Auto"
+          list={listId}
+          aria-invalid={!valid}
+          value={text}
+          onChange={(event) => setDraft(event.target.value)}
+          onBlur={commit}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") event.currentTarget.blur();
+            if (event.key === "Escape") setDraft(null);
+          }}
+        />
+      </div>
+      <p className="body-note">{note}</p>
+    </div>
   );
 }
 
@@ -1304,7 +1377,7 @@ function StartScreen({
           <path d="M24 5 L28 20 L43 24 L28 28 L24 43 L20 28 L5 24 L20 20 Z" className="star" />
         </svg>
       </div>
-      <h1 className="start-title">Spellbound Flight</h1>
+      <h1 className="start-title">Timeless</h1>
       <p className="start-tagline">
         {s.settings.players === 1 ? "One caster, one drone, and the magic of it" : "Two casters, one drone, and the magic between them"}
       </p>
@@ -1702,7 +1775,7 @@ export function Spells({ onLeaderboard }: { onLeaderboard: () => void }) {
           </svg>
         </div>
         <div className="title">
-          <h2>Spellbound Flight</h2>
+          <h2>Timeless</h2>
           <p>Two casters, one drone, and the magic between them</p>
         </div>
         <nav className="view-tabs" aria-label="View">

@@ -459,8 +459,12 @@ class Engine:
 
         # A stop is a stop for the music too. The wand keeps being tracked, so
         # the orchestra can come back in cleanly after the stop is cleared.
-        if self.estopped:
-            self.sequencer.reset()
+        # Reachy's tutorial (the Spells page) is heard on its own too: the music
+        # holds from Start until it has been said (or skipped), then comes back
+        # in from the top, fading in.
+        hushed = self.speaker.busy
+        if self.estopped or hushed:
+            self.sequencer.reset(fade_in=hushed)
             notes: list[Note] = []
         else:
             # The music turns fancy for as long as the circles last.

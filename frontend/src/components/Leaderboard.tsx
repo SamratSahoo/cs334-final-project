@@ -10,6 +10,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { clock } from "../spells/round";
 import { ROUND } from "../spells/spellbook";
 import { Starfield } from "./Starfield";
+import { Confirm } from "./ui";
 
 interface Entry {
   id: string;
@@ -23,6 +24,8 @@ const REFRESH_MS = 4000;
 export function Leaderboard({ onPlay }: { onPlay: () => void }) {
   const [entries, setEntries] = useState<Entry[] | null>(null);
   const [error, setError] = useState("");
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const root = useRef<HTMLDivElement>(null);
 
   const load = useCallback(async () => {
@@ -48,6 +51,25 @@ export function Leaderboard({ onPlay }: { onPlay: () => void }) {
     void load();
   };
 
+  // Only after the confirmation dialog's "Clear leaderboard".
+  const clearAll = async () => {
+    setConfirmClear(false);
+    setClearing(true);
+    try {
+      const response = await fetch("/api/leaderboard", { method: "DELETE" });
+      if (!response.ok) throw new Error(`the server said ${response.status}`);
+      setEntries([]);
+      setError("");
+    } catch (e) {
+      setError(`Could not clear the leaderboard: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setClearing(false);
+      void load();
+    }
+  };
+
+  const rounds = entries?.length ?? 0;
+
   const fullScreen = () => {
     if (document.fullscreenElement) void document.exitFullscreen();
     else void root.current?.requestFullscreen();
@@ -60,7 +82,7 @@ export function Leaderboard({ onPlay }: { onPlay: () => void }) {
         <div className="title">
           <h2>Leaderboard</h2>
           <p>
-            Spellbound Flight: each hoop flown in {clock(ROUND.seconds)} scores {ROUND.pointsPerHoop}{" "}
+            Timeless: each hoop flown in {clock(ROUND.seconds)} scores {ROUND.pointsPerHoop}{" "}
             {ROUND.pointsPerHoop === 1 ? "point" : "points"}
           </p>
         </div>
@@ -71,8 +93,28 @@ export function Leaderboard({ onPlay }: { onPlay: () => void }) {
           <button className="arcane-button" onClick={fullScreen}>
             Full screen
           </button>
+          <button
+            className="arcane-button danger"
+            disabled={rounds === 0 || clearing}
+            title={rounds === 0 ? "The leaderboard is already empty" : "Remove every round from the leaderboard"}
+            onClick={() => setConfirmClear(true)}
+          >
+            {clearing ? "Clearing…" : "Clear leaderboard"}
+          </button>
         </div>
       </header>
+      {confirmClear && (
+        <Confirm
+          title="Clear the leaderboard?"
+          points={[
+            `All ${rounds} ${rounds === 1 ? "round" : "rounds"} and their photos will be deleted.`,
+            "This cannot be undone.",
+          ]}
+          action="Clear leaderboard"
+          onConfirm={() => void clearAll()}
+          onCancel={() => setConfirmClear(false)}
+        />
+      )}
       {error && <div className="callout">{error}</div>}
       {entries && entries.length === 0 && (
         <p className="board-empty">No rounds yet. Press Start on the Spells page, and cast Leviosa to start the clock.</p>

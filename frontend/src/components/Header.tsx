@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { audio } from "../audio";
 import { live, useLive } from "../live";
 import type { Tick } from "../types";
@@ -119,7 +119,11 @@ export function Header({
   onHide?: () => void; // Where it can be collapsed, a ☰ button that does.
 }) {
   const { state } = useLive(6);
-  const [soundOn, setSoundOn] = useState(false);
+  // The sound may be turned on elsewhere too (the Spells page's Start).
+  const soundOn = useSyncExternalStore(
+    (changed) => audio.subscribe(changed),
+    () => audio.enabled,
+  );
   const stopped = state?.estop ?? false;
 
   // Space stops everything from anywhere, except while typing in a field.
@@ -176,10 +180,9 @@ export function Header({
       <button
         className={`sound-toggle ${soundOn ? "" : "needs-attention"}`}
         aria-pressed={soundOn}
-        onClick={async () => {
+        onClick={() => {
           if (soundOn) audio.disable();
-          else await audio.enable();
-          setSoundOn(!soundOn);
+          else void audio.enable();
         }}
       >
         {soundOn ? "Sound on" : "Turn sound on"}

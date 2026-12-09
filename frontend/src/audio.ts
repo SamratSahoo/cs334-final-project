@@ -37,6 +37,7 @@ function hallImpulse(context: AudioContext): AudioBuffer {
 
 class Audio {
   enabled = false;
+  private listeners = new Set<() => void>();
   private context: AudioContext | null = null;
   private sections: Record<string, GainNode> = {};
   private buffers = new Map<string, AudioBuffer>();
@@ -44,6 +45,8 @@ class Audio {
   private samples: Sample[] = [];
   private clockGap: number | null = null;
   private reverb: GainNode | null = null;
+  private output: GainNode | null = null;
+  private hushed = false;
 
   // Browsers only allow sound after a click, so this must run from one.
   async enable() {
@@ -81,6 +84,8 @@ class Audio {
       send.gain.value = 0.9;
       send.connect(convolver).connect(output);
       this.reverb = send;
+      this.output = output;
+      if (this.hushed) output.gain.value = 0;
       for (const section of ["drones", "gita"]) {
         const gain = context.createGain();
         gain.connect(output);
@@ -91,11 +96,39 @@ class Audio {
     await this.context.resume();
     this.enabled = true;
     this.load(this.samples);
+    this.changed();
   }
 
   disable() {
     this.enabled = false;
     void this.context?.suspend();
+    this.changed();
+  }
+
+  // While Reachy explains the game (the Spells page's tutorial) the server
+  // sends no music; this quickly fades out what it had already sent (a pad
+  // rings on for a bar), so nothing is heard under the voice. Lifted at once:
+  // the server's music fades itself back in.
+  hush(on: boolean) {
+    if (on === this.hushed) return;
+    this.hushed = on;
+    const gain = this.output?.gain;
+    if (!gain || !this.context) return;
+    const now = this.context.currentTime;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(gain.value, now);
+    gain.setTargetAtTime(on ? 0 : 1, now, on ? 0.12 : 0.02);
+  }
+
+  // Told whenever the sound is turned on or off, from anywhere (the top bar's
+  // button, or the Spells page's Start).
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private changed() {
+    for (const listener of this.listeners) listener();
   }
 
   load(samples: Sample[]) {

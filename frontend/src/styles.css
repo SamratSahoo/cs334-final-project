@@ -2474,6 +2474,28 @@ kbd {
   color: var(--muted);
 }
 
+/* Each drone's Streaming ID, typed. */
+.cast-settings .drone-body input[type="number"] {
+  width: 96px;
+  flex: none;
+  font-family: var(--mono);
+  background: rgba(10, 8, 30, 0.8);
+}
+
+.cast-settings .drone-body input[aria-invalid="true"] {
+  border-color: var(--warning);
+}
+
+.cast-settings .drone-body .body-note {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.cast-settings .body-warn {
+  color: var(--warning);
+}
+
 .cast-settings code {
   font-family: var(--mono);
   font-size: 11px;
@@ -3192,6 +3214,43 @@ kbd {
 
 .board-points {
   margin-right: 18px; /* Room for the remove button. */
+}
+
+/* Clear leaderboard: red-tinged so it isn't mistaken for Play. */
+.arcane-button.danger {
+  border-color: rgba(255, 120, 120, 0.4);
+  color: #ffb4b4;
+}
+
+.arcane-button.danger:hover:not(:disabled) {
+  border-color: rgba(255, 120, 120, 0.75);
+  color: #ffd0d0;
+  box-shadow: 0 0 14px rgba(255, 100, 100, 0.25);
+}
+
+.arcane-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+
+/* The confirmation, in the Spells look (it shows in full screen too). */
+.spells .dialog {
+  max-width: 460px;
+  padding: 22px;
+  border-radius: 16px;
+  background: linear-gradient(180deg, rgba(36, 28, 84, 0.97), rgba(14, 11, 36, 0.98));
+  box-shadow: 0 0 40px rgba(155, 130, 255, 0.25);
+}
+
+.spells .dialog h3 {
+  font: 600 20px var(--display);
+  letter-spacing: 0.06em;
+  color: var(--gold-bright);
+}
+
+.spells .dialog ul {
+  font: italic 500 18px var(--flavor);
 }
 
 /* ------------------------------------------------------------ Start screen */

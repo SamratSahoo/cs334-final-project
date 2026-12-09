@@ -54,6 +54,23 @@ def test_an_entry_can_be_removed_with_its_photo(client, tmp_path):
     assert client.delete(f"/api/leaderboard/{made['id']}").status_code == 404
 
 
+def test_the_whole_board_can_be_cleared_with_its_photos(client, tmp_path):
+    client.post("/api/leaderboard", json=entry(3))
+    client.post("/api/leaderboard", json=entry(1, photo=None))
+    client.post("/api/leaderboard", json=entry(7))
+    assert len(list((tmp_path / "board").glob("*.jpg"))) == 2
+    response = client.delete("/api/leaderboard")
+    assert response.status_code == 200 and response.json() == {"cleared": 3}
+    assert client.get("/api/leaderboard").json()["entries"] == []
+    assert list((tmp_path / "board").glob("*.jpg")) == []
+    # Still cleared after a restart, and clearing an empty board is fine.
+    assert Leaderboard(tmp_path / "board").entries() == []
+    assert client.delete("/api/leaderboard").json() == {"cleared": 0}
+    # The board still takes new rounds afterwards.
+    client.post("/api/leaderboard", json=entry(2))
+    assert [e["points"] for e in client.get("/api/leaderboard").json()["entries"]] == [2]
+
+
 def test_bad_entries_are_refused(client):
     assert client.post("/api/leaderboard", json=entry(-1)).status_code == 422
     assert client.post("/api/leaderboard", json=entry("lots")).status_code == 422
@@ -68,6 +85,7 @@ def test_other_sites_cannot_add_or_remove_entries(client):
     assert client.post("/api/leaderboard", json=entry(9), headers=evil).status_code == 403
     made = client.post("/api/leaderboard", json=entry(1)).json()
     assert client.delete(f"/api/leaderboard/{made['id']}", headers=evil).status_code == 403
+    assert client.delete("/api/leaderboard", headers=evil).status_code == 403
     assert len(client.get("/api/leaderboard").json()["entries"]) == 1
 
 
